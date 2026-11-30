@@ -94,3 +94,12 @@ Text only, or synthetic audio. Synthetic audio is made from the reading list
 goes into the repository. A recording used for scoring is deleted after
 scoring (D-51). Tests that need speech use synthetic audio or a live run, not
 stored recordings.
+
+Run these from the repository root. The gate runs `check` and the tests of the
+script (`scripts/fixtures.test.mjs`).
+
+| Command | What it does |
+|---|---|
+| `node scripts/fixtures.mjs check` | Fails unless every file under `fixtures/` has one row in `fixtures/README.md`, no audio file is tracked, every fixture is text, and `fixtures/speech/expected.tsv` matches the reading list |
+| `node scripts/fixtures.mjs expected` | Prints `fixtures/speech/expected.tsv`; write it to that file after a change of the reading list |
+| `node scripts/fixtures.mjs audio --out "$OUT_DIR"` | macOS only: writes 90 synthetic WAV files and `index.tsv` into a folder outside git, with the default system voices of `vi-VN`, `en-US` and `en-IN`. It needs the Xcode command line tools and downloads nothing |

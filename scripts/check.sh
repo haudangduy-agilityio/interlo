@@ -169,6 +169,8 @@ run_step() {
 }
 
 run_quick() {
+  run_step "fixtures check" node node scripts/fixtures.mjs check
+  run_step "fixtures self-test" node node --test scripts/fixtures.test.mjs
   run_step "cargo fmt --check" cargo-fmt cargo fmt --all --check
   run_step "cargo clippy" cargo-clippy cargo clippy --workspace --all-targets -- -D warnings
   run_step "cargo test" cargo cargo test --workspace
