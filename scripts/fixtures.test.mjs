@@ -11,6 +11,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -32,12 +33,16 @@ const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 const READING_LIST = readFileSync(join(REPO, "docs/m0/reading-list.md"), "utf8");
 const made = [];
 
+// A git hook sets variables that would point the git calls below at the real repository.
+for (const name of Object.keys(process.env)) if (name.startsWith("GIT_")) delete process.env[name];
+
 after(() => {
   for (const folder of made) rmSync(folder, { recursive: true, force: true });
 });
 
 function scratch() {
-  const folder = mkdtempSync(join(tmpdir(), "fixtures-"));
+  // The resolved path: the command writes through it, and the temporary folder is a link.
+  const folder = realpathSync(mkdtempSync(join(tmpdir(), "fixtures-")));
   made.push(folder);
   return folder;
 }
@@ -109,9 +114,14 @@ describe("expected results", () => {
   });
 
   it("keeps ID order when the reading list rows are out of order", () => {
-    const first = READING_LIST.match(/^\| en_001 \|.*\n/m)[0];
-    const moved = READING_LIST.replace(first, "").replace(/^(\| en_010 \|.*\n)/m, `$1${first}`);
-    assert.deepEqual(rowsOf(moved), rows);
+    const move = (text, from, after) => {
+      const row = text.match(new RegExp(`^\\| ${from} \\|.*\n`, "m"))[0];
+      const place = new RegExp(`^(\\| ${after} \\|.*\n)`, "m");
+      return text.replace(row, "").replace(place, `$1${row}`);
+    };
+    for (const [from, after] of [["en_001", "en_010"], ["vi_001", "vi_030"], ["clip_001", "clip_040"]]) {
+      assert.deepEqual(rowsOf(move(READING_LIST, from, after)), rows, from);
+    }
   });
 
   it("gives each kind of run its text ID, language, group and kind", () => {
@@ -131,7 +141,7 @@ describe("expected results", () => {
   });
 
   it("does not count a term inside a longer word or next to a digit", () => {
-    const text = listWith("en_001", () => "| en_001 | predeploy deploy2 \u0111cache cached |");
+    const text = listWith("en_001", () => "| en_001 | predeploy deploy2 2deploy \u0111cache cached |");
     assert.equal(columnsOf(rowsOf(text), "en_us_001")[5], "-");
   });
 
@@ -205,7 +215,7 @@ describe("check: the fixture README", () => {
     refused(check(repository({ rows: [...GOOD_ROWS, `| gone.json | ${ROW} |`] })), /gone\.json.*no file/);
   });
 
-  it("fails on unequal numbers even when every file has a row", () => {
+  it("prints two different numbers for a second row of one file", () => {
     const result = check(repository({ rows: [...GOOD_ROWS, GOOD_ROWS[2]] }));
     refused(result, /ipc\/a\.json has a second row/);
     assert.deepEqual(result.out, ["fixtures: files 3, README rows 4"]);
@@ -251,8 +261,11 @@ describe("check: no recorded voice", () => {
     });
 
     it(`has git ignore a .${extension} file`, () => {
-      const result = spawnSync("git", ["check-ignore", "--no-index", "-q", `sample.${extension}`], { cwd: REPO });
-      assert.equal(result.status, 0);
+      const options = { cwd: REPO, encoding: "utf8" };
+      const result = spawnSync("git", ["check-ignore", "--no-index", "-v", `sample.${extension}`], options);
+      // The rule must come from this repository, not from the settings of one Mac, and it
+      // must not be a negated rule: those are reported here too.
+      assert.match(result.stdout, /^\.gitignore:\d+:[^!]/);
     });
   }
 
@@ -279,7 +292,7 @@ describe("check: no recorded voice", () => {
     execFileSync("git", ["init", "-q"], { cwd: root });
     write(root, "a b/c.wav", "x");
     write(root, "untracked.txt", "x");
-    execFileSync("git", ["add", "a b/c.wav"], { cwd: root });
+    execFileSync("git", ["add", "--force", "a b/c.wav"], { cwd: root });
     assert.deepEqual(gitTrackedFiles(root), ["a b/c.wav"]);
   });
 });
@@ -396,6 +409,15 @@ describe("audio", () => {
     );
   });
 
+  it("writes through the resolved folder when --out is a link", () => {
+    const real = scratch();
+    const link = join(scratch(), "link");
+    symlinkSync(real, link);
+    const speech = fakeSpeech();
+    assert.equal(audio(join(link, "new"), { speech }).status, 0);
+    assert.equal(speech.calls[0].file, join(real, "new", "vi_001.wav"));
+  });
+
   it("gives the same files on a second start and leaves other files", () => {
     const out = scratch();
     write(out, "notes.txt", "mine");
@@ -415,8 +437,19 @@ function refusedBeforeSpeaking(result, speech, reason) {
   assert.deepEqual(speech.calls, []);
 }
 
+/** An error of the shape that Node gives for a tool that exits with a failure. */
+function toolError(stderr) {
+  return Object.assign(new Error(`Command failed: tool\n${stderr}\n`), { stderr: `${stderr}\n` });
+}
+
 describe("audio refusals", () => {
-  for (const argv of [["audio"], ["audio", "--out"], ["audio", "--out", ""], ["audio", "folder"]]) {
+  for (const argv of [
+    ["audio"],
+    ["audio", "--out"],
+    ["audio", "--out", ""],
+    ["audio", "folder"],
+    ["audio", "--other", "folder"],
+  ]) {
     it(`needs --out: ${JSON.stringify(argv)}`, () => {
       const speech = fakeSpeech();
       refusedBeforeSpeaking(command(argv, { root: repository(), speech }), speech, /needs --out/);
@@ -463,6 +496,17 @@ describe("audio refusals", () => {
     }
   });
 
+  it("refuses a folder that it cannot look into", () => {
+    const folder = scratch();
+    chmodSync(folder, 0o000);
+    try {
+      const speech = fakeSpeech();
+      refusedBeforeSpeaking(audio(join(folder, "new"), { speech }), speech, /cannot be checked.*EACCES/);
+    } finally {
+      chmodSync(folder, 0o700);
+    }
+  });
+
   for (const target of ["index.tsv", "clip_040.wav"]) {
     it(`refuses when ${target} is a symbolic link or a folder, and writes nothing`, () => {
       const elsewhere = join(scratch(), "kept");
@@ -500,13 +544,43 @@ describe("audio refusals", () => {
     });
   }
 
+  // The lookup of one locale fails for the last of them, so the reason cannot name another.
+  for (const [method, failsFor, subject] of [
+    ["installedVoices", undefined, /for vi-VN, en-US, en-IN:/],
+    ["defaultVoice", "en-IN", /for en-IN:/],
+  ]) {
+    it(`names the locale and the reason when ${method} fails`, () => {
+      const fake = fakeSpeech();
+      const speech = {
+        ...fake,
+        [method]: (locale) => {
+          if (locale === failsFor) throw toolError("no developer tools");
+          return fake[method](locale);
+        },
+      };
+      const out = join(scratch(), "new");
+      const result = audio(out, { speech });
+      refused(result, /no developer tools$/);
+      assert.match(result.err, subject);
+      assert.ok(!existsSync(out));
+    });
+  }
+
   const failures = [
-    ["the speech tool fails", () => { throw new Error("tool broke\nmore detail"); }],
+    ["the speech tool fails", () => { throw toolError("tool broke\nmore detail"); }, /tool broke$/],
+    [
+      "the speech tool runs out of time after a warning",
+      () => {
+        throw Object.assign(toolError("a warning"), { code: "ETIMEDOUT", message: "spawnSync tool ETIMEDOUT" });
+      },
+      /spawnSync tool ETIMEDOUT$/,
+    ],
+    ["the file is cut short", ({ file }) => writeFileSync(file, wav(8).subarray(0, -8))],
     ["the speech tool writes no file", () => {}],
     ["the file holds only a header", ({ file }) => writeFileSync(file, wav(0))],
     ["the file is not audio", ({ file }) => writeFileSync(file, "x".repeat(100))],
   ];
-  for (const [name, fault] of failures) {
+  for (const [name, fault, reason = /en_us_002/] of failures) {
     it(`names the run and leaves no index when ${name}, also after a good start`, () => {
       const out = scratch();
       assert.equal(audio(out).status, 0);
@@ -516,6 +590,7 @@ describe("audio refusals", () => {
       });
       const result = audio(out, { speech });
       refused(result, /en_us_002/);
+      assert.match(result.err, reason);
       assert.ok(!result.err.includes("\n"), result.err);
       assert.ok(!existsSync(join(out, "index.tsv")));
     });

@@ -1,6 +1,6 @@
 # Fixtures
 
-Fixtures are text only: no audio, no model files. A fixture made from a person's voice needs that person's written consent, recorded in this file.
+Fixtures are text only: no audio, no model files. A fixture made from a person's voice needs that person's written consent, recorded in this file. No fixture is made from a person's voice today, so the check accepts one consent value; add a new value to the check together with the first consent record.
 `fixtures/ipc` holds the IPC contract payloads; the Rust and the UI test suites both read it.
 `fixtures/audio` holds one sample of the output of the system audio tool (`system_profiler SPAudioDataType -json`) with generic device names; the `audio-io` tests read it.
 

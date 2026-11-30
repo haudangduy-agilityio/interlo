@@ -19,7 +19,7 @@ const EXPECTED = "fixtures/speech/expected.tsv";
 const USAGE = "usage: node scripts/fixtures.mjs check | expected | audio --out <folder>";
 
 /** A refusal that the user can act on. Its message is one line. */
-export class FixtureError extends Error {}
+class FixtureError extends Error {}
 
 function refuse(reason) {
   throw new FixtureError(reason);
@@ -106,15 +106,16 @@ const VIETNAMESE_LOCALE = "vi-VN";
 
 // The accent groups of the English sentences, with the locale whose system voice reads each
 // one. No system voice speaks the `vn` group, so its runs have no audio: they are read live.
+const US_GROUP = { group: "us", locale: "en-US" };
 const GROUPS = [
-  { group: "us", locale: "en-US" },
+  US_GROUP,
   { group: "in", locale: "en-IN" },
   { group: "vn", locale: null },
 ];
 
 /** One speech run per text and accent group, in the order of the expected file. */
 export function speechRuns({ vi, en, terms, clips }) {
-  const run = (row, fields) => ({
+  const speechRun = (row, fields) => ({
     runId: row.id,
     textId: row.id,
     group: "none",
@@ -124,10 +125,10 @@ export function speechRuns({ vi, en, terms, clips }) {
     terms: termsIn(row.text, terms),
   });
   return [
-    ...vi.map((row) => run(row, { language: "vi", kind: row.kind })),
+    ...vi.map((row) => speechRun(row, { language: "vi", kind: row.kind })),
     ...GROUPS.flatMap(({ group, locale }) =>
       en.map((row) =>
-        run(row, {
+        speechRun(row, {
           runId: row.id.replace("en_", `en_${group}_`),
           language: "en",
           group,
@@ -141,9 +142,9 @@ export function speechRuns({ vi, en, terms, clips }) {
       clips
         .filter((row) => row.language === language)
         .map((row) =>
-          run(row, {
+          speechRun(row, {
             language,
-            ...(language === "en" ? GROUPS[0] : {}),
+            ...(language === "en" ? US_GROUP : {}),
             kind: row.kind,
           }),
         ),
@@ -245,7 +246,6 @@ function checkReadme(root, files) {
   for (const file of files.filter((name) => !listed.has(name))) {
     problems.push(`fixtures/${file} has no row in ${README}`);
   }
-  if (files.length !== rows.length) problems.push("the two numbers differ");
   return { count: rows.length, problems };
 }
 
@@ -323,15 +323,18 @@ const INDEX_COLUMNS = [
   "expected_terms",
 ];
 
+/** What is at `path`, or null when nothing is. Any other failure is a refusal. */
 function entryAt(path) {
   try {
     return lstatSync(path);
-  } catch {
-    return null;
+  } catch (error) {
+    // ENOTDIR: a part of the path is a file, so nothing is there.
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    return refuse(`the path ${path} cannot be checked: ${error.code}`);
   }
 }
 
-/** The output folder as an absolute path, after proof that nothing in git can receive it. */
+/** The resolved output folder, after proof that it is not inside a git working tree. */
 function outputFolder(path) {
   const target = resolve(path);
   let existing = target;
@@ -344,7 +347,7 @@ function outputFolder(path) {
   }
   for (let folder = real; ; folder = dirname(folder)) {
     if (entryAt(join(folder, ".git"))) refuse(`the output is inside a git working tree: ${folder}`);
-    if (dirname(folder) === folder) return target;
+    if (dirname(folder) === folder) return join(real, relative(existing, target));
   }
 }
 
@@ -359,14 +362,29 @@ function checkTargets(folder, names) {
 }
 
 /**
+ * The reason that a tool gave. Node puts the command line before it in the message. A tool
+ * that ran out of time may have written only a warning, so Node's reason is used then.
+ */
+const toolReason = (error) =>
+  ((error.code !== "ETIMEDOUT" && error.stderr?.trim()) || error.message).split("\n")[0];
+
+/**
  * The default voice of each locale. The speech tool exits with success on a voice it does
  * not have and speaks with another one, so each name must be in the installed list.
  */
 function voicesFor(locales, speech) {
-  const installed = speech.installedVoices();
+  const ask = (subject, question) => {
+    try {
+      return question();
+    } catch (error) {
+      return refuse(`no voice for ${subject}: the voice lookup failed: ${toolReason(error)}`);
+    }
+  };
+  // The voice list serves every locale, so its failure names them all.
+  const installed = ask(locales.join(", "), () => speech.installedVoices());
   return new Map(
     locales.map((locale) => {
-      const name = speech.defaultVoice(locale);
+      const name = ask(locale, () => speech.defaultVoice(locale));
       if (!installed.some((voice) => voice.name === name && voice.locale === locale)) {
         refuse(`no installed default voice for ${locale}; nothing was downloaded`);
       }
@@ -395,7 +413,7 @@ function speak(run, file, voice, speech) {
   try {
     speech.synthesize({ voice, text: run.text, file });
   } catch (error) {
-    refuse(`${run.runId}: the speech tool failed: ${error.message.split("\n")[0]}`);
+    refuse(`${run.runId}: the speech tool failed: ${toolReason(error)}`);
   }
   if (wavAudioBytes(file) === 0) refuse(`${run.runId}: the speech tool left no audio`);
 }
@@ -432,13 +450,15 @@ for locale in [${LOCALES.map((locale) => `"${locale}"`).join(", ")}] {
 }
 `;
 
+const SPEECH_TIMEOUT_MS = 120_000;
+
 // A line of the voice list: the name, the locale, then a sample sentence after "#".
 const VOICE_LINE = /^(.+?)\s+([a-z]{2})_([A-Z]{2})\s+#/;
 
 /** The speech system of macOS. A tool starts without a shell; text goes in as its input. */
 export function macSpeech(exec = execFileSync) {
   const run = (tool, args, input) =>
-    exec(tool, args, { input, encoding: "utf8", stdio: "pipe", timeout: 120_000 });
+    exec(tool, args, { input, encoding: "utf8", stdio: "pipe", timeout: SPEECH_TIMEOUT_MS });
   let defaults;
   return {
     defaultVoice(locale) {

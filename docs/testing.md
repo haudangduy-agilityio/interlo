@@ -102,4 +102,4 @@ script (`scripts/fixtures.test.mjs`).
 |---|---|
 | `node scripts/fixtures.mjs check` | Fails unless every file under `fixtures/` has one row in `fixtures/README.md`, no audio file is tracked, every fixture is text, and `fixtures/speech/expected.tsv` matches the reading list |
 | `node scripts/fixtures.mjs expected` | Prints `fixtures/speech/expected.tsv`; write it to that file after a change of the reading list |
-| `node scripts/fixtures.mjs audio --out "$OUT_DIR"` | macOS only: writes 90 synthetic WAV files and `index.tsv` into a folder outside git, with the default system voices of `vi-VN`, `en-US` and `en-IN`. It needs the Xcode command line tools and downloads nothing |
+| `node scripts/fixtures.mjs audio --out "$OUT_DIR"` | macOS only: writes 90 synthetic WAV files and `index.tsv` into a folder outside git, with the default system voices of `vi-VN`, `en-US` and `en-IN`. It needs the macOS command line developer tools and downloads nothing |

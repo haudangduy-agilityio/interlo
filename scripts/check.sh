@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One gate for local runs and CI.
-#   scripts/check.sh quick   format, lint, unit and integration tests, typecheck, GitLab template check
+#   scripts/check.sh quick   fixture check, format, lint, unit and integration tests, typecheck, GitLab template check
 #   scripts/check.sh full    quick, then UI build, desktop build and the hook tests (the gate)
 #   scripts/check.sh supply  dependency audit: npm audit (shipped and dev tooling both block; accepted exceptions in scripts/audit-dev.mjs) and cargo deny (install: cargo install cargo-deny --locked)
 #   scripts/check.sh e2e     end-to-end journeys only (out of the gate for now)
