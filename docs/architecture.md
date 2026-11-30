@@ -32,6 +32,11 @@ the speech recognition files, opens the microphone through `audio-io`, hands the
 samples to the chain and records its status in the privacy policy. The sample flow
 of the `demo-data` feature uses `MeetingState` in place of the session.
 
+The shell also depends on `store` for the database. At start, in every build,
+`src/data_store.rs` opens `~/Library/Application Support/Interlo/interlo.db` and
+keeps the open store. No command reads it yet. A database that does not open stays
+as it is; the app starts without it and logs one line with a code.
+
 ## Crates
 
 | Crate | Owns | Threads | Must never |

@@ -1935,6 +1935,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "store",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

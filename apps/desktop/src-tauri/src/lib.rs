@@ -8,6 +8,7 @@
 
 pub mod clock;
 pub mod commands;
+pub mod data_store;
 pub mod events;
 pub mod first_paint;
 pub mod ipc;
@@ -38,6 +39,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             first_paint::show_after_delay(app.handle());
+            // The database opens here, before the first command. A failure is
+            // logged by code and the app starts without it.
+            app.manage(data_store::start(
+                std::env::var_os("HOME"),
+                &mut std::io::stderr(),
+            ));
             // The sample flow of a `demo-data` build.
             #[cfg(feature = "demo-data")]
             app.manage(MeetingState::default());
