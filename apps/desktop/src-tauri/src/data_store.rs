@@ -87,19 +87,19 @@ mod tests {
             .unwrap();
     }
 
-    /// The bytes of the database file and of its log; none for a folder or a
-    /// missing file.
+    /// The bytes of the database file and of its write-ahead log; none for a
+    /// folder or a missing file.
     fn bytes_of(path: &Path) -> [Option<Vec<u8>>; 2] {
-        let mut log = path.as_os_str().to_owned();
-        log.push("-wal");
-        [fs::read(path).ok(), fs::read(PathBuf::from(log)).ok()]
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        [fs::read(path).ok(), fs::read(PathBuf::from(wal)).ok()]
     }
 
-    fn database_files_beside(path: &Path) -> Vec<String> {
+    /// The names of everything in the folder of `path`.
+    fn entries_beside(path: &Path) -> Vec<String> {
         fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| name.ends_with(".db"))
             .collect()
     }
 
@@ -215,7 +215,7 @@ mod tests {
             assert_eq!(log, format!("{expected} no database is open\n"), "{case}");
             assert!(bytes_of(&path) == before, "{case}: the files changed");
             assert_eq!(path.is_dir(), was_folder, "{case}");
-            assert_eq!(database_files_beside(&path), ["interlo.db"], "{case}");
+            assert_eq!(entries_beside(&path), ["interlo.db"], "{case}");
         }
     }
 }
