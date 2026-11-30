@@ -4,9 +4,10 @@
 Cargo.toml                 Rust workspace; every crate below is a member
 crates/
   meeting-core/            protocol, session states, coordinator, policy gate, start-check input rules
-  audio-io/                devices, device list, setup report, readiness probe, capture plan, microphone capture, callback guards, output, ring buffer, resampler
+  audio-io/                devices, device list, setup report, readiness probe, capture plan, topology planner, microphone capture, callback guards, output, ring buffer, resampler
     src/device_list.rs       reads the device list with one fixed system tool, sorts devices into kinds
     src/setup_report.rs      the eight setup items with typed fixes and the Bluetooth warning
+    src/topology.rs          pure role assignment and routing refusal planner
     src/probe.rs             readiness probe: microphone permission by a short open, version check, tap fact, fact assembly
     src/mic.rs               microphone source (`MicCapture`), backend trait, device choice by name, error mapping
     src/mic_callback.rs      the callback core: mono mix-down, level, conversion to 16 kHz, ring push (callback safe)
@@ -19,6 +20,7 @@ crates/
     tests/realtime_scan.rs   callback-side files, and the marked audio-thread regions of probe.rs, name no lock, blocking, allocating or log call
     tests/mic_callback.rs    callback core without a sound card: level, ring never blocks, conversion, counters
     tests/mic_capture.rs     microphone source on a fake backend: device by name, errors, start and stop
+    tests/topology.rs        pure topology planning across modes and device-role rules
   engine-host/             engine traits, registry (policy-checked), test mocks, segmenter, language gate, speech events and features, utterance spans, live chain, ONNX adapters
   playback/                playback queue, speed-up, mixer
   store/                   the one database file: schema versions, journal, projections, full-text index

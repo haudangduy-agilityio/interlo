@@ -16,6 +16,7 @@ pub mod realtime;
 pub mod resample;
 pub mod ring;
 pub mod setup_report;
+pub mod topology;
 
 pub use capture::{capture_plan, CaptureError, CaptureMethod, CaptureSource};
 pub use device_list::{read_devices, DeviceListError, DeviceSnapshot};
@@ -34,4 +35,8 @@ pub use ring::{ring_buffer, RingConsumer, RingProducer};
 pub use setup_report::{
     build_report, mic_permission_from_error, microphone, InputOpenError, MicPermission, ModelState,
     SetupFacts, SetupFix, SetupItem, SetupItemId, SetupReport, SetupState, SetupWarning,
+};
+pub use topology::{
+    plan_topology, AudioPlan, AudioRole, ChosenDevices, MeetingMode, ProblemClass, RoutingProblem,
+    TopologyError, TopologyFacts,
 };

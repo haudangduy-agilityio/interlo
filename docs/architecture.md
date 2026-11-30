@@ -42,7 +42,7 @@ as it is; the app starts without it and logs one line with a code.
 | Crate | Owns | Threads | Must never |
 |---|---|---|---|
 | meeting-core | Protocol, session states, coordinator (line state), policy gate, egress guard (`GuardedClient`) | One actor task for the coordinator | Store audio; rewrite a final line; let text leave the Mac by default |
-| audio-io | Devices, device list and setup report (eight items, typed fixes, Bluetooth warning), readiness probe (microphone permission by a short open, macOS version, tap fact), capture plan (process tap, then 2ch virtual device, else refuse), microphone capture, callback guards, output, ring buffers, resampling | Real-time callback plus one router thread; a short reader thread while the device list runs; a `mic-probe` worker for the microphone check, which can outlive the call while a system dialog is open | Allocate, lock or log in the callback; block capture when a consumer is slow |
+| audio-io | Devices, device list and setup report (eight items, typed fixes, Bluetooth warning), readiness probe (microphone permission by a short open, macOS version, tap fact), capture plan (process tap, then 2ch virtual device, else refuse), pure topology planner (`plan_topology`), microphone capture, callback guards, output, ring buffers, resampling | Real-time callback plus one router thread; a short reader thread while the device list runs; a `mic-probe` worker for the microphone check, which can outlive the call while a system dialog is open | Allocate, lock or log in the callback; block capture when a consumer is slow |
 | engine-host | Engine traits (Vad, Recognizer, Translator, Synthesizer, SpeakerId, Summarizer), registry checked by the privacy policy at registration and at every use, test mocks (feature `mock`), segmenter, language gate, the voice activity adapter (`OnnxVad`, in process) and its start and end events (`SpeechDetector`), the recognition adapter (`OnnxRecognizer`, in process: one call takes one slice of speech, 0.1 s to 30 s long, and returns its Vietnamese text), the span rules (`utterance`: lead-in, cut at 15 s, minimum length) and the one speech chain (`live_chain`: samples from a source the shell passes in, to captions, delay, p50 and p95; `cancel` starts no new work and does not wait, `stop` also waits for a sink call that runs; it does not depend on `audio-io`), the translation adapter (`OnnxTranslator`, in process: one call takes one Vietnamese text and returns its English text) | Per session a reader thread (runs the detector) and a recognition thread (runs the recognizer). Planned: one worker thread per model | Open a network connection; hand out an engine the policy refuses; send anything of a session after its stop |
 | playback | Single playback queue, pitch-preserving speed-up of 1.10x while catching up, play once per segment, unplug hold, mixer and ducking | Real-time callback for the mix | Cut, skip or reorder a segment; send the partner's original audio into the meeting |
 | store | The one database file: schema version and migrations, journal, projections, full-text index, cascade delete and its cleanup | One writer, background reads; the journal writes through the store connection | Store audio; rewrite a final line; change the content of a database that it refuses |
@@ -61,6 +61,14 @@ as it is; the app starts without it and logs one line with a code.
 
 The engine reaches audio through two traits in `audio-io` (D-167), so a source
 or a sink can change without a change in the engine or in the playback queue.
+
+`plan_topology` is a pure planner for the roles used by a meeting mode: microphone,
+capture, voice output and listening. A chosen device is never replaced. Without a
+chosen capture device, capture prefers direct capture then the 2ch route; voice
+output uses the 16ch route. No two of the four roles may share a virtual device,
+and route devices cannot be the microphone or listening device. An unrecognised
+listening output is refused except in mode Listen with direct capture, where it
+passes. Every refusal reports all missing or unsafe assignments.
 
 ```text
 CaptureSource (process tap, 2ch virtual device, later others)
