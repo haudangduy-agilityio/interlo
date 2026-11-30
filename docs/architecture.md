@@ -32,6 +32,11 @@ the speech recognition files, opens the microphone through `audio-io`, hands the
 samples to the chain and records its status in the privacy policy. The sample flow
 of the `demo-data` feature uses `MeetingState` in place of the session.
 
+The shell also depends on `store` for the database. At start, in every build,
+`src/data_store.rs` opens `~/Library/Application Support/Interlo/interlo.db` and
+keeps the open store. No command reads it yet. A database that does not open stays
+as it is; the app starts without it and logs one line with a code.
+
 ## Crates
 
 | Crate | Owns | Threads | Must never |
@@ -50,7 +55,7 @@ of the `demo-data` feature uses `MeetingState` in place of the session.
 | updater (planned, M4-15; the code location is decided in that task) | Update check, background download, signature check with the updater's own key, the "Restart to update" state (D-61, ADR 0015) | Background task | Check or download while a meeting runs; restart the app during a meeting; send more than the request for the manifest file; install an update with a wrong signature; open a connection outside the policy-owned client |
 | driver installer (planned, M1; the code location is decided in that task) | One-press install of the virtual audio driver: native confirmation, pinned download, SHA-256 check, administrator prompt, device wait, loopback test (D-69, ADR 0016) | Background task; the shell shows the dialogs | Bundle or redistribute the installer; take a URL from the webview; run an installer that failed its hash; see the administrator password |
 | integration-tests | Cross-crate tests only: capture, journal replay, pipeline, records, settings, meeting delete down to the file bytes | Test threads | Ship code, or hold logic that belongs to a crate |
-| interlo-desktop (apps/desktop/src-tauri) | Tauri bridge: commands for control, channels for streams; the one session (start, stop, load, capture, policy status) and the check of the model files at launch; stops an active session when the main page starts loading | Async handlers; slow session work on blocking threads | Send settings or keys to the webview; allow broad capabilities; load a model file that failed its check; allow a download during a session |
+| interlo-desktop (apps/desktop/src-tauri) | Tauri bridge: commands for control, channels for streams; the one session (start, stop, load, capture, policy status) and the check of the model files at launch; opens the database at start; stops an active session when the main page starts loading | Async handlers; slow session work on blocking threads | Send settings or keys to the webview; allow broad capabilities; load a model file that failed its check; allow a download during a session |
 
 ## Audio adapter boundary
 

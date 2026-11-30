@@ -30,6 +30,7 @@ engine-host = { path = "../../../crates/engine-host" }
 meeting-core = { path = "../../../crates/meeting-core" }
 model-store = { path = "../../../crates/model-store" }
 playback = { path = "../../../crates/playback" }
+store = { path = "../../../crates/store" }
 workspace-notes = { path = "../../../crates/workspace-notes" }
 rustix = { version = "1.1", features = ["process"] }
 

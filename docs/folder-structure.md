@@ -43,6 +43,7 @@ apps/
   desktop/src-tauri/       Tauri shell
     src/commands/          one file per command group (history, meeting, models, notes, settings, setup, start checks)
     src/clock.rs           time source for the shell
+    src/data_store.rs      path of the database file and the open at start
     src/first_paint.rs     shows the hidden main window after a delay if the page did not (safety net)
     src/native_confirm.rs  native dialog that proves an owner click (ADR 0006)
     src/navigation.rs      webview navigation rules (only the app itself)
