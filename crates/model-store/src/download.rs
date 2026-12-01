@@ -1686,6 +1686,41 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_between_redirect_hops_makes_no_further_request() {
+        let temp = TempDir::new();
+        let cancel = crate::CancelToken::default();
+        let cancel_from_transport = cancel.clone();
+        let fetch = FakeFetch::new([
+            reply(302, Some("https://second.example.net/weights.bin")),
+            reply(200, None),
+        ])
+        .with_callback(move |call| {
+            if call == 1 {
+                cancel_from_transport.cancel();
+            }
+        });
+        let (guard, _) = client(fetch.clone());
+
+        let result = download_pack(
+            &ENTRY,
+            &PACK,
+            Some(crate::confirmation_for_tests("fixture")),
+            policy,
+            &guard,
+            temp.path(),
+            &cancel,
+        );
+
+        assert_cause(result, "the download was cancelled");
+        assert_eq!(
+            fetch.calls(),
+            vec!["https://allowed.example.com/weights.bin"]
+        );
+        assert!(!temp.path().join("weights.bin").exists());
+        assert!(!temp.path().join("weights.bin.part").exists());
+    }
+
+    #[test]
     fn cancel_stops_before_the_next_block() {
         let temp = TempDir::new();
         let cancel = crate::CancelToken::default();
