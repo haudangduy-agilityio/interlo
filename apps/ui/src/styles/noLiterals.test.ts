@@ -71,8 +71,27 @@ describe("tokens only (AC-03)", () => {
 describe("caption layout (SL-02)", () => {
   it("caption_is_one_column_source_first", () => {
     const css = readFileSync(`${SRC}styles.css`, "utf8");
-    const captionRule = css.match(/\.caption\s*\{([^}]*)\}/)?.[1] ?? "";
-    expect(captionRule).toMatch(/grid-template-columns:\s*1fr\s*;/);
+    // The base rule sets the one column itself.
+    expect(css.match(/\.caption\s*\{([^}]*)\}/)?.[1]).toMatch(/grid-template-columns:\s*1fr\s*;/);
+    // Every rule that styles the caption box, the ones inside a media query included.
+    const columns = [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter(([, selectors]) =>
+        selectors.split(",").some((selector) => {
+          const subject =
+            selector
+              .trim()
+              .split(/[\s>+~]+/)
+              .at(-1) ?? "";
+          return /\.caption(?:--[\w-]+)?(?![\w-])/.test(subject);
+        }),
+      )
+      .flatMap(([, , body]) => body.split(";"))
+      .map((declaration) => declaration.trim())
+      .filter((declaration) => /^grid(?:-template(?:-columns)?)?\s*:/.test(declaration));
+    expect(columns).not.toEqual([]);
+    expect(columns.filter((declaration) => declaration !== "grid-template-columns: 1fr")).toEqual(
+      [],
+    );
     const html = renderToStaticMarkup(
       createElement(CaptionList, {
         captions: [
