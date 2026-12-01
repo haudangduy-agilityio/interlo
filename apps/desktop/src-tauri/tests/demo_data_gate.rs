@@ -370,7 +370,11 @@ mod default_start {
         };
         let events = Arc::new(Count::default());
         let sink: Arc<dyn SessionSink> = events.clone();
-        let error = session.start(&args, "m1".to_string(), sink).unwrap_err();
+        session.start_requested();
+        let page = session.take_requested_page();
+        let error = session
+            .start(&args, "m1".to_string(), sink, page)
+            .unwrap_err();
         assert_eq!(error.code, ErrorCode::SetupIncomplete);
         assert_eq!(
             error.message,

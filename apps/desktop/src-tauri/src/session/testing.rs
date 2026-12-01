@@ -34,7 +34,7 @@ use crate::session::machine::{LoadedEngines, Machine};
 use crate::session::model_check::ModelCheck;
 use crate::session::policy::shared_policy;
 use crate::session::voice::PLAYER_THREAD;
-use crate::session::Session;
+use crate::session::{PageId, Session};
 
 /// SHA-256 of the bytes `abc`, the content of every test model file.
 const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -1163,8 +1163,20 @@ impl Rig {
     }
 
     pub fn start_with(&self, args: &StartMeetingArgs) -> IpcResult<MeetingHandle> {
+        self.run(self.request(), args)
+    }
+
+    /// A start request reaches the app. Gives the page it belongs to.
+    pub fn request(&self) -> PageId {
+        self.session.start_requested();
+        self.session.take_requested_page()
+    }
+
+    /// Run the start of a request of `page`.
+    pub fn run(&self, page: PageId, args: &StartMeetingArgs) -> IpcResult<MeetingHandle> {
         let id = format!("m{}", self.next_id.fetch_add(1, Ordering::SeqCst));
-        self.session.start(args, id, Arc::new(self.events.clone()))
+        self.session
+            .start(args, id, Arc::new(self.events.clone()), page)
     }
 
     pub fn start(&self) -> IpcResult<MeetingHandle> {

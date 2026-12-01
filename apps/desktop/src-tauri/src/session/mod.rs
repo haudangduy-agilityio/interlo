@@ -7,6 +7,8 @@ mod engines;
 pub(crate) mod flight;
 pub mod machine;
 pub mod model_check;
+#[cfg(test)]
+mod page_tests;
 pub mod policy;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -14,4 +16,4 @@ pub(crate) mod testing;
 mod tests;
 mod voice;
 
-pub use controller::Session;
+pub use controller::{PageId, Session};

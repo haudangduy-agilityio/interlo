@@ -64,22 +64,28 @@ pub fn run() {
             Ok(())
         })
         .manage(model_store::DownloadRegistry::default())
-        .invoke_handler(tauri::generate_handler![
-            commands::setup::check_setup,
-            commands::models::list_models,
-            commands::models::download_model,
-            commands::models::cancel_model_download,
-            commands::meeting::start_meeting,
-            commands::meeting::stop_meeting,
-            commands::meeting::set_mute,
-            commands::history::list_meetings,
-            commands::settings::get_settings,
-            commands::settings::set_setting,
-            commands::notes::list_notes,
-            commands::notes::add_note,
-            commands::corrections::correct_line,
-            commands::corrections::revert_line_correction,
-        ])
+        .invoke_handler(|invoke| {
+            // Before the command runs: a start notes the page that asked for it.
+            #[cfg(not(feature = "demo-data"))]
+            commands::meeting::mark_start_request(&invoke);
+            let handler: fn(tauri::ipc::Invoke) -> bool = tauri::generate_handler![
+                commands::setup::check_setup,
+                commands::models::list_models,
+                commands::models::download_model,
+                commands::models::cancel_model_download,
+                commands::meeting::start_meeting,
+                commands::meeting::stop_meeting,
+                commands::meeting::set_mute,
+                commands::history::list_meetings,
+                commands::settings::get_settings,
+                commands::settings::set_setting,
+                commands::notes::list_notes,
+                commands::notes::add_note,
+                commands::corrections::correct_line,
+                commands::corrections::revert_line_correction,
+            ];
+            handler(invoke)
+        })
         .run(tauri::generate_context!())
         .expect("error while running the Interlo desktop shell");
 }

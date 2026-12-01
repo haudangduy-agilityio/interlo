@@ -3,6 +3,10 @@ use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use meeting_core::policy::PrivacyPolicy;
+#[cfg(not(feature = "demo-data"))]
+use tauri::ipc::{CommandArg, CommandItem, Invoke, InvokeError};
+#[cfg(not(feature = "demo-data"))]
+use tauri::Runtime;
 use tauri::{AppHandle, Manager, State};
 
 use crate::clock::{now_ms, unique_id};
@@ -19,7 +23,7 @@ use crate::ipc::{
     SetupStatus, StartChecks, StartMeetingArgs,
 };
 #[cfg(not(feature = "demo-data"))]
-use crate::session::{controller, Session};
+use crate::session::{controller, PageId, Session};
 
 /// The id of the running meeting of the sample flow, if any. A `demo-data`
 /// build manages it; another build uses a `Session`.
@@ -172,11 +176,52 @@ pub(crate) fn policy(_app: &AppHandle) -> PrivacyPolicy {
     download_policy()
 }
 
+/// The name of the command that asks for a session.
+pub const START_COMMAND: &str = "start_meeting";
+
+/// Note the page of a start request. It runs where the request arrives: the
+/// command itself runs later, on another thread, and a new page may load first.
+#[cfg(not(feature = "demo-data"))]
+pub(crate) fn mark_start_request(invoke: &Invoke) {
+    if invoke.message.command() != START_COMMAND {
+        return;
+    }
+    if let Some(session) = invoke
+        .message
+        .webview_ref()
+        .app_handle()
+        .try_state::<Session>()
+    {
+        session.start_requested();
+    }
+}
+
+/// The page of the start request that a command answers. It reads nothing that
+/// the webview sends. It is the first parameter of `start_meeting`: arguments
+/// are read in order, so a noted request is read also when a later argument is
+/// refused.
+#[cfg(not(feature = "demo-data"))]
+pub struct StartPage(PageId);
+
+#[cfg(not(feature = "demo-data"))]
+impl<'de, R: Runtime> CommandArg<'de, R> for StartPage {
+    fn from_command(command: CommandItem<'de, R>) -> Result<Self, InvokeError> {
+        let session = command
+            .message
+            .webview_ref()
+            .app_handle()
+            .try_state::<Session>()
+            .ok_or_else(|| InvokeError::from(IpcError::no_meeting()))?;
+        Ok(Self(session.take_requested_page()))
+    }
+}
+
 /// Waits for the setup check and the load, so it runs on a blocking thread and
 /// holds nothing that `stop_meeting` needs.
 #[cfg(not(feature = "demo-data"))]
 #[tauri::command]
 pub async fn start_meeting(
+    page: StartPage,
     app: AppHandle,
     mode: String,
     meeting_app_id: String,
@@ -190,7 +235,7 @@ pub async fn start_meeting(
     let id = unique_id("meeting", now_ms());
     tauri::async_runtime::spawn_blocking(move || {
         let events = Arc::new(app.clone());
-        app.state::<Session>().start(&args, id, events)
+        app.state::<Session>().start(&args, id, events, page.0)
     })
     .await
     // The task panicked, and its session was released on the way out.

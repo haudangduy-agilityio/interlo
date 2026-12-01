@@ -8,6 +8,7 @@
 //! voice output. `LiveChain::stop` and `LiveChain::record_voice` wait for the
 //! gate, so they run without the phase lock.
 
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -86,6 +87,11 @@ struct Shared {
     policy: SharedPolicy,
     clock: Arc<dyn Clock>,
     phase: Mutex<Phase>,
+    /// The number of the load of the main page. It only grows.
+    page: AtomicU32,
+    /// The start requests whose command has not read its page: their number in
+    /// the upper half, the page of the first of them in the lower half.
+    waiting: AtomicU64,
 }
 
 impl Shared {
@@ -483,6 +489,13 @@ impl ChainSink for Forward {
     }
 }
 
+/// The number of one load of the main page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageId(u32);
+
+/// One request in the count of waiting start requests.
+const ONE_WAITING: u64 = 1 << 32;
+
 /// Managed state of the app: the one session and what it reads.
 pub struct Session {
     shared: Arc<Shared>,
@@ -503,6 +516,8 @@ impl Session {
                 policy,
                 clock,
                 phase: Mutex::default(),
+                page: AtomicU32::new(0),
+                waiting: AtomicU64::new(0),
             }),
         }
     }
@@ -523,14 +538,60 @@ impl Session {
         policy::current(&self.shared.policy)
     }
 
-    /// Start a session. Blocks until it runs, is refused or fails. Refusal
-    /// order: mode, a session that exists, setup, start checks. `starting` is
-    /// sent only for a start that passed them all.
+    /// A start request reached the app: it belongs to the page that is loaded
+    /// now, or, while an older request waits, to the page of that one. Runs
+    /// where commands arrive, so it takes no lock.
+    pub fn start_requested(&self) {
+        let loaded = u64::from(self.shared.page.load(Ordering::SeqCst));
+        // The closure always gives a value, so the update cannot fail.
+        let _ = self
+            .shared
+            .waiting
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |waiting| {
+                Some(if waiting < ONE_WAITING {
+                    ONE_WAITING | loaded
+                } else {
+                    waiting + ONE_WAITING
+                })
+            });
+    }
+
+    /// The command of one waiting request reads its page: the page of the first
+    /// waiting request. Commands may read in any order, since the answer is
+    /// never newer than the page of a request that waits.
+    pub fn take_requested_page(&self) -> PageId {
+        let before = self
+            .shared
+            .waiting
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |waiting| {
+                waiting.checked_sub(ONE_WAITING)
+            })
+            // Without a waiting request the count stays zero.
+            .unwrap_or_else(|unchanged| unchanged);
+        // The lower half is the page.
+        PageId((before % ONE_WAITING) as u32)
+    }
+
+    /// A new main page begins to load: the session of the page before it ends,
+    /// and a start of that page is refused when it comes to take the session.
+    pub fn page_replaced(&self, events: &dyn SessionSink) {
+        // Counted before the stop takes the lock: the stop ends a session that
+        // was taken first, and a later reservation reads the new number.
+        self.shared.page.fetch_add(1, Ordering::SeqCst);
+        // Without a session there is nothing to end.
+        let _ = self.stop(events);
+    }
+
+    /// Start a session for a request of `page`. Blocks until it runs, is refused
+    /// or fails. Refusal order: mode, a replaced page, a session that exists,
+    /// setup, start checks. `starting` is sent only for a start that passed them
+    /// all.
     pub fn start(
         &self,
         args: &StartMeetingArgs,
         meeting_id: String,
         events: Arc<dyn SessionSink>,
+        page: PageId,
     ) -> IpcResult<MeetingHandle> {
         if matches!(
             parse_mode(&args.mode)?,
@@ -538,7 +599,7 @@ impl Session {
         ) {
             return Err(IpcError::not_implemented("This mode"));
         }
-        let mut start = self.reserve(meeting_id, events)?;
+        let mut start = self.reserve(meeting_id, events, page)?;
 
         let mut answer = self.shared.setup(true);
         if answer.waited {
@@ -582,9 +643,18 @@ impl Session {
         start.run(microphone, headphones, engines)
     }
 
-    /// Take the one session for a new start.
-    fn reserve(&self, id: String, events: Arc<dyn SessionSink>) -> IpcResult<Reservation<'_>> {
+    /// Take the one session for a new start of the page that is loaded now.
+    fn reserve(
+        &self,
+        id: String,
+        events: Arc<dyn SessionSink>,
+        page: PageId,
+    ) -> IpcResult<Reservation<'_>> {
         let mut phase = self.shared.phase();
+        if page != PageId(self.shared.page.load(Ordering::SeqCst)) {
+            // The page that asked is gone, as after a stop.
+            return Err(IpcError::no_meeting());
+        }
         if !matches!(*phase, Phase::Idle) {
             return Err(IpcError::meeting_running());
         }

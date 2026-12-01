@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
+use interlo_desktop::commands::meeting::START_COMMAND;
 use serde_json::Value;
 
 fn read(relative: &str) -> String {
@@ -75,6 +76,45 @@ fn every_command_in_the_handler_is_in_the_app_manifest() {
     let handler = handler_commands();
     assert_eq!(handler.len(), 14, "{handler:?}");
     assert_eq!(handler, manifest_commands());
+}
+
+#[test]
+fn the_command_that_marks_a_start_is_the_start_command() {
+    assert_eq!(START_COMMAND, "start_meeting");
+    assert!(manifest_commands().contains(START_COMMAND));
+}
+
+/// The framework reads the arguments in order and stops at the first one it
+/// refuses, so the page must be first: a noted request is then always read.
+/// The reading must give the page that it takes, not a page of its own.
+#[test]
+fn the_start_command_reads_the_page_before_its_other_arguments() {
+    let source = read("src/commands/meeting.rs");
+    let (_, command) = source
+        .split_once(
+            "#[cfg(not(feature = \"demo-data\"))]\n#[tauri::command]\npub async fn start_meeting(",
+        )
+        .expect("the start command of the default build");
+    let first = command.split([',', ')']).next().unwrap_or_default().trim();
+    assert!(first.ends_with(": StartPage"), "first parameter: {first}");
+
+    let (_, reading) = source
+        .split_once("for StartPage {")
+        .expect("StartPage reads a command argument");
+    let (reading, _) = reading
+        .split_once("\n}\n")
+        .expect("the end of that reading");
+    assert_eq!(
+        reading.matches("take_requested_page").count(),
+        1,
+        "{reading}"
+    );
+    assert!(
+        reading
+            .trim_end()
+            .ends_with("Ok(Self(session.take_requested_page()))\n    }"),
+        "the page of the request is the page given: {reading}"
+    );
 }
 
 #[test]
