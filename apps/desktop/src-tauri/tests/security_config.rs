@@ -117,6 +117,23 @@ fn the_start_command_reads_the_page_before_its_other_arguments() {
     );
 }
 
+/// No test loads a real page, so the source is read: the default build reports
+/// the load as a replaced page. A plain stop would end a session but let a start
+/// of the old page run.
+#[test]
+fn a_load_of_the_main_page_reaches_the_session_as_a_replaced_page() {
+    let source = read("src/navigation.rs");
+    let words = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains(
+            "on_main_page_load(webview.label(), payload.event(), || { \
+             #[cfg(not(feature = \"demo-data\"))] \
+             app.state::<Session>().page_replaced(app);"
+        ),
+        "the default build reports a replaced page: {source}"
+    );
+}
+
 #[test]
 fn main_window_is_granted_exactly_the_app_commands_core_defaults_and_window_show() {
     let capability = json("capabilities/default.json");

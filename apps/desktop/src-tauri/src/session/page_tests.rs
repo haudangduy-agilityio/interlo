@@ -19,8 +19,9 @@ fn refusal(result: IpcResult<MeetingHandle>) -> (ErrorCode, String) {
 #[test]
 fn a_start_from_a_replaced_page_opens_nothing() {
     let rig = Rig::new();
-    let old = rig.request();
+    rig.session.start_requested();
     rig.session.page_replaced(&rig.events);
+    let old = rig.session.take_requested_page();
 
     assert_eq!(
         refusal(rig.run(old, &start_args("speak", true))),
@@ -185,6 +186,7 @@ fn a_start_runs_again_when_no_request_waits() {
 #[test]
 fn two_waiting_starts_of_one_page_behave_as_today() {
     let rig = Rig::new();
+    rig.session.page_replaced(&rig.events);
     rig.session.start_requested();
     rig.session.start_requested();
     let first = rig.session.take_requested_page();
