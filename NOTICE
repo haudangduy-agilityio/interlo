@@ -34,8 +34,8 @@ downloads them from inside the app. Each model keeps its own licence.
    Apache-2.0. Source: see docs/m0/candidates.md.
    Language support: Vietnamese, with English words inside Vietnamese text
    (project README and model card).
-   Licence screen: the app shows this licence and a non-commercial flag before
-   download and asks you to accept (D-47).
+   Licence screen: the app shows this licence before download and asks you to
+   accept (D-47).
 
 The speaker model and the summary model are not chosen yet. They will be listed
 here when they are, with their licences.
