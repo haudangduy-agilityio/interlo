@@ -203,8 +203,8 @@ pub(crate) static PACKS: &[Pack] = &[
             },
             ModelFile {
                 rel_path: "voices/preset.bin",
-                url: "https://huggingface.co/zeroweight-ai/ZeroTTS/resolve/18d6681518a4becaed3c125ceb3c7db59905fe86/voices/hamy/voice.bin",
-                sha256_hex: "e137f9544c20c491b3d139aeebb1d8549f8bd6f84f035a2df78830d3baec025d",
+                url: "https://huggingface.co/zeroweight-ai/ZeroTTS/resolve/18d6681518a4becaed3c125ceb3c7db59905fe86/voices/quangminh/voice.bin",
+                sha256_hex: "5e1073679c7b82ce817f01ea5269307bbb9bb5c22717d218a419ca4185be390c",
                 size_bytes: 30720,
             },
         ],
@@ -419,6 +419,28 @@ mod tests {
         for id in ["sr", "tr", "enV", "viV"] {
             assert_eq!(entry_for(id).unwrap().id, id);
         }
+    }
+
+    #[test]
+    fn the_voice_pack_downloads_the_chosen_male_preset() {
+        let pack = pack_of(entry_for("enV").unwrap());
+        let file = |name: &str| {
+            let found: Vec<_> = pack.files.iter().filter(|f| f.rel_path == name).collect();
+            assert_eq!(found.len(), 1, "{name}");
+            found[0]
+        };
+        let preset = file("voices/preset.bin");
+        // Built from a neighbour url, so that no source name is repeated here.
+        let base = file("config.json").url.strip_suffix("config.json").unwrap();
+        assert_eq!(preset.url, format!("{base}voices/quangminh/voice.bin"));
+        assert!(preset
+            .url
+            .contains("/18d6681518a4becaed3c125ceb3c7db59905fe86/"));
+        assert_eq!(preset.size_bytes, 30720);
+        assert_eq!(
+            preset.sha256_hex,
+            "5e1073679c7b82ce817f01ea5269307bbb9bb5c22717d218a419ca4185be390c"
+        );
     }
 
     #[test]
