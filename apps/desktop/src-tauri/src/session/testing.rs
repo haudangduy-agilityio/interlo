@@ -676,6 +676,10 @@ impl Events {
         self.sent.lock().unwrap().clone()
     }
 
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.sent)
+    }
+
     pub fn statuses(&self) -> Vec<RunState> {
         self.all()
             .into_iter()

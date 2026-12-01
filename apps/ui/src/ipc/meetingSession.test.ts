@@ -331,10 +331,66 @@ describe("sessionReducer late update for an evicted line", () => {
     expect(state.evictedLineIds).not.toContain("l1");
   });
 
+  it("late_translation_of_a_long_evicted_line_does_not_return_it", () => {
+    let state = running;
+    state = sessionReducer(state, { type: "caption", event: event(1), nowMs: 2000 });
+    state = feed(state, 2, MAX_CAPTION_LINES + MAX_EVICTED_LINE_IDS + 10);
+    expect(state.pendingEvictedLineIds).toContain("l1");
+    const late = sessionReducer(state, {
+      type: "caption",
+      event: { ...event(1), target: "translated", targetStatus: "done", isFinal: true },
+      nowMs: 4000,
+    });
+    expect(late.captions.map((line) => line.segmentId)).not.toContain("l1");
+    expect(late.pendingEvictedLineIds).not.toContain("l1");
+  });
+
   it("a new meeting forgets the evicted ids", () => {
     const full = feed(running, 1, MAX_CAPTION_LINES + 1);
     const fresh = sessionReducer(full, { type: "startRequested" });
     expect(fresh.evictedLineIds).toEqual([]);
+  });
+});
+
+describe("stale pending translation events", () => {
+  it("stale_pending_event_keeps_the_translation", () => {
+    const final = (id: string, status: "done" | "failed") => ({
+      lineId: id,
+      direction: "in" as const,
+      isFinal: true,
+      source: "source",
+      target: status === "done" ? "translated" : "",
+      targetStatus: status,
+      targetDelayMs: null,
+      delayMs: 1,
+    });
+    for (const status of ["done", "failed"] as const) {
+      let state = sessionReducer(running, {
+        type: "caption",
+        event: final(status, status),
+        nowMs: 1000,
+      });
+      const previous = state.captions[0];
+      state = sessionReducer(state, {
+        type: "caption",
+        event: { ...final(status, "done"), target: "", targetStatus: "pending" },
+        nowMs: 2000,
+      });
+      expect(state.captions[0]).toEqual(previous);
+    }
+    let ended = sessionReducer(running, {
+      type: "caption",
+      event: final("ended", "done"),
+      nowMs: 1000,
+    });
+    ended = sessionReducer(ended, { type: "status", state: "idle" });
+    const before = ended.captions[0];
+    ended = sessionReducer(ended, {
+      type: "caption",
+      event: { ...final("ended", "done"), target: "", targetStatus: "pending" },
+      nowMs: 2000,
+    });
+    expect(ended.captions[0]).toEqual(before);
   });
 });
 

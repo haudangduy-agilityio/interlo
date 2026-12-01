@@ -1063,6 +1063,7 @@ fn translator_load_failure_refuses_start() {
 #[test]
 fn no_caption_follows_stop_with_a_held_translator() {
     let rig = Rig::new();
+    let sink_count_before_start = rig.events.strong_count();
     rig.fake.translator.hold.hold();
     let _release = ReleaseOnDrop(&rig.fake.translator.hold);
     rig.start().unwrap();
@@ -1078,6 +1079,8 @@ fn no_caption_follows_stop_with_a_held_translator() {
     until("translator call returned", || {
         rig.fake.translator.returned.load(Ordering::SeqCst)
     });
-    thread::sleep(Duration::from_millis(200));
+    until("translation worker dropped its event sink", || {
+        rig.events.strong_count() == sink_count_before_start
+    });
     assert_eq!(rig.events.all(), after_stop);
 }

@@ -13,6 +13,8 @@ export interface SessionState {
   captions: SessionCaption[];
   /** Ids of lines that left `captions` because of the cap, newest last. Their late updates are ignored. */
   evictedLineIds: readonly string[];
+  /** Evicted lines that still wait for their translation. Kept until it arrives, past the bound. */
+  pendingEvictedLineIds: readonly string[];
   latency: LatencyEvent | null;
   banner: BannerEvent | null;
   mutedOut: boolean;
@@ -26,6 +28,7 @@ export const initialSession: SessionState = {
   startedAtMs: null,
   captions: [],
   evictedLineIds: [],
+  pendingEvictedLineIds: [],
   latency: null,
   banner: null,
   mutedOut: false,
@@ -106,20 +109,31 @@ function withCaption(state: SessionState, event: CaptionEvent, nowMs: number): S
   const index = state.captions.findIndex((c) => c.segmentId === caption.segmentId);
   if (index === -1) {
     // A late update for a line that the cap already removed must not come back as a new row.
-    if (state.evictedLineIds.includes(caption.segmentId)) return state;
+    const id = caption.segmentId;
+    if (state.pendingEvictedLineIds.includes(id)) {
+      if (caption.translationStatus === "pending") return state;
+      const waiting = state.pendingEvictedLineIds.filter((other) => other !== id);
+      return { ...state, pendingEvictedLineIds: waiting };
+    }
+    if (state.evictedLineIds.includes(id)) return state;
     const all = [...state.captions, caption];
     if (all.length <= MAX_CAPTION_LINES) return { ...state, captions: all };
     const cut = all.length - MAX_CAPTION_LINES;
-    const evicted = [...state.evictedLineIds, ...all.slice(0, cut).map((c) => c.segmentId)];
+    const removed = all.slice(0, cut);
+    const evicted = [...state.evictedLineIds, ...removed.map((c) => c.segmentId)];
+    const waiting = removed.filter((c) => c.translationStatus === "pending");
     return {
       ...state,
       captions: all.slice(cut),
       evictedLineIds: evicted.slice(-MAX_EVICTED_LINE_IDS),
+      pendingEvictedLineIds: [...state.pendingEvictedLineIds, ...waiting.map((c) => c.segmentId)],
     };
   }
   // A later event for the same line keeps the line's first start time.
   const next = state.captions.slice();
   const previous = state.captions[index];
+  // The first event of a final line is its only pending one: a repeat adds nothing.
+  if (previous.sourceStatus === "final" && caption.translationStatus === "pending") return state;
   next[index] =
     previous.sourceStatus === "final"
       ? {
