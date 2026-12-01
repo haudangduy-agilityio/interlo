@@ -7,6 +7,7 @@
 use meeting_core::protocol::{Envelope, EventPayload, Language, SegmentStatus, TranscriptSegment};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use store::{MeetingDeletion, Store, Utterance};
 
 const MEETING_ID: &str = "m1";
@@ -27,13 +28,19 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new() -> Self {
+        // Tests of this file start together and can read the same clock value,
+        // so the counter makes each name unique.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("delete-meeting-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = std::env::temp_dir().join(format!(
+            "delete-meeting-{}-{nanos}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).expect("temp dir");
         Self(dir)
     }
 }
