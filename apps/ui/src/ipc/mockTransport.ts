@@ -39,6 +39,8 @@ export interface MockOptions {
   models?: ModelInfo[];
   devices?: Partial<Record<DeviceItemId, SetupItemState>>;
   settings?: AppSettings;
+  /** A configured model transfer failure for IPC contract tests. */
+  modelDownloadError?: IpcError;
   /** Emit sample status, caption and model progress events. Default true. */
   autoEmit?: boolean;
 }
@@ -392,6 +394,7 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     // The contract's order: the id first, then the licence.
     if (!model) return fail("INVALID_INPUT", unknownModelMessage(args?.id));
     if (args?.licenceAccepted !== true) return fail("INVALID_INPUT", "Accept the licence first.");
+    if (options.modelDownloadError) return Promise.reject({ ...options.modelDownloadError });
     // The state is final at once in the mock. The real shell reports "downloading" first.
     model.state = "ok";
     if (autoEmit) emitSampleProgress(model);

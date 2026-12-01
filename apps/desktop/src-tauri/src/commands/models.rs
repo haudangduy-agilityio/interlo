@@ -1,12 +1,15 @@
-use meeting_core::egress::{FetchError, FetchRequest, FetchResponse, HttpFetch};
+use meeting_core::egress::{real_client, GuardedClient, HttpFetch};
+#[cfg(test)]
+use meeting_core::egress::{FetchError, FetchRequest, FetchResponse, Permit};
 use meeting_core::policy::PrivacyPolicy;
 use model_store::{
-    CancelToken, DownloadRegistry, ModelEntry, ModelError, ModelSpec, OwnerConfirmation,
+    CancelToken, DownloadFailure, DownloadRegistry, ModelEntry, ModelError, OwnerConfirmation,
 };
 use std::path::{Path, PathBuf};
 use tauri::Manager;
 
 use crate::commands::meeting;
+use crate::egress_log::StderrEgressLog;
 use crate::ipc::{
     CancelModelDownloadArgs, DownloadModelArgs, ErrorCode, IpcError, IpcResult, ModelInfo,
     ModelState,
@@ -147,37 +150,25 @@ pub struct TransferJob {
     pub pack_dir: PathBuf,
 }
 
-/// The transfer step of the shell: the model-store downloader. In M1-04.2 the
-/// downloader only runs its gate and stops with `NotImplemented`; M1-04.4 fills
-/// it and walks every file of the pack (here: the first file, for the gate).
-pub fn store_transfer<'a>(
-    fetch: &'a dyn HttpFetch,
-    policy: &'a PrivacyPolicy,
-) -> impl FnOnce(TransferJob) -> Result<(), ModelError> + 'a {
-    move |job| {
-        let pack = model_store::pack_of(job.entry);
-        let file = pack
-            .files
-            .first()
-            .ok_or(ModelError::NotImplemented("a pack with no files"))?;
-        let spec = ModelSpec {
-            id: job.entry.id.to_string(),
-            url: file.url.to_string(),
-            sha256_hex: file.sha256_hex.to_string(),
-            size_cap_bytes: file.size_bytes,
-        };
-        model_store::download(&spec, Some(job.confirmation), policy, fetch, &job.pack_dir)
-    }
-}
-
-/// The fetch of the shell until M1-04.4 builds the real client: it never
-/// reaches a network.
-struct UnavailableFetch;
-
-impl HttpFetch for UnavailableFetch {
-    fn get(&self, _request: &FetchRequest) -> Result<FetchResponse, FetchError> {
-        Err(FetchError::Connection)
-    }
+fn run_transfer<T, L, F>(
+    job: TransferJob,
+    policy_source: F,
+    client: &GuardedClient<T, L>,
+) -> Result<(), ModelError>
+where
+    T: HttpFetch,
+    L: meeting_core::egress::EgressLog,
+    F: Fn() -> PrivacyPolicy,
+{
+    model_store::download_pack(
+        job.entry,
+        model_store::pack_of(job.entry),
+        Some(job.confirmation),
+        policy_source,
+        client,
+        &job.pack_dir,
+        &job.token,
+    )
 }
 
 /// `MEETING_RUNNING` while a meeting runs or starts: nothing is downloaded then.
@@ -200,7 +191,7 @@ fn refuse_during_meeting(meeting_running: &dyn Fn() -> bool) -> IpcResult<()> {
 /// never held while it is open.
 ///
 /// A declined dialog returns Ok and changes nothing (D-3). A cancel (during the
-/// dialog or the transfer) also returns Ok and leaves no `.part` file.
+/// dialog or transfer) also returns Ok and leaves no `.part` file.
 pub fn request_download_with(
     id: &str,
     licence_accepted: bool,
@@ -231,15 +222,24 @@ pub fn request_download_with(
     };
     match transfer(job) {
         Ok(()) => Ok(()),
-        Err(ModelError::Cancelled) => {
+        Err(ModelError::Download(DownloadFailure::Cancelled)) => {
             // A leftover partial file is removed at the next start of the pack
             // (M1-04.4), so a failed cleanup does not turn a cancel into an error.
             let _ = model_store::remove_partial_files(&pack_dir);
             Ok(())
         }
-        // M1-04.4 maps the failures of a real download to `MODEL_ERROR`.
-        Err(_) => Err(IpcError::not_implemented("Model download")),
+        Err(ModelError::Download(DownloadFailure::MeetingRunning)) => Err(IpcError::new(
+            ErrorCode::MeetingRunning,
+            "A meeting is running.",
+        )),
+        Err(ModelError::Download(cause)) => Err(model_download_error(cause)),
+        Err(ModelError::Io(_)) => Err(model_download_error(DownloadFailure::DiskWrite)),
+        Err(_) => Err(model_download_error(DownloadFailure::ServerError)),
     }
+}
+
+fn model_download_error(cause: DownloadFailure) -> IpcError {
+    IpcError::new(ErrorCode::ModelError, format!("Download failed: {cause}."))
 }
 
 /// `request_download_with` with the native dialog, the model-store downloader and
@@ -253,10 +253,10 @@ pub fn request_download(
     // Refuse a bad request before anything reads the home folder.
     check_download_request(id, licence_accepted)?;
     let Some(dir) = models_dir() else {
-        return Err(IpcError::not_implemented("Model download"));
+        return Err(model_download_error(DownloadFailure::DiskWrite));
     };
-    // The policy is read after the dialog, so the transfer sees the session
-    // status of that moment.
+    // Construct the guarded transport only after owner confirmation. The policy
+    // passed to `real_client` is the gate's policy; fetch reads the current value.
     request_download_with(
         id,
         licence_accepted,
@@ -264,7 +264,11 @@ pub fn request_download(
         &dir,
         &|| meeting::meeting_running(app),
         |prompt| native_confirm::confirm_download(app, prompt),
-        |job| store_transfer(&UnavailableFetch, &meeting::policy(app))(job),
+        |job| {
+            let initial_policy = meeting::policy(app);
+            let client = real_client(&initial_policy, StderrEgressLog::stderr());
+            run_transfer(job, || meeting::policy(app), &client)
+        },
     )
 }
 
@@ -293,8 +297,7 @@ pub async fn download_model(
         request_download(&app, &registry, &args.id, args.licence_accepted)
     })
     .await
-    // The task panicked: nothing finished, so report the download as unavailable.
-    .unwrap_or_else(|_| Err(IpcError::not_implemented("Model download")))
+    .unwrap_or_else(|_| Err(model_download_error(DownloadFailure::ServerError)))
 }
 
 #[tauri::command]
@@ -311,7 +314,31 @@ mod tests {
     use super::*;
     use crate::commands::setup::sample_setup_status;
     use crate::ipc::{SetupGroup, SetupItemId};
+    use model_store::DownloadFailure;
     use std::cell::{Cell, RefCell};
+
+    /// The test transfer keeps the production download path but supplies a fake transport.
+    fn store_transfer<'a>(
+        fetch: &'a dyn HttpFetch,
+        policy: &'a PrivacyPolicy,
+    ) -> impl FnOnce(TransferJob) -> Result<(), ModelError> + 'a {
+        move |job| {
+            let client = GuardedClient::new(BorrowedFetch(fetch), StderrEgressLog::stderr());
+            run_transfer(job, || policy.clone(), &client)
+        }
+    }
+
+    struct BorrowedFetch<'a>(&'a dyn HttpFetch);
+
+    impl HttpFetch for BorrowedFetch<'_> {
+        fn get<'a>(
+            &'a self,
+            permit: &Permit,
+            request: &FetchRequest,
+        ) -> Result<FetchResponse<'a>, FetchError> {
+            self.0.get(permit, request)
+        }
+    }
 
     const IDS: [&str; 4] = ["sr", "tr", "enV", "viV"];
 
@@ -320,7 +347,11 @@ mod tests {
     struct CountingFetch(Cell<u32>);
 
     impl HttpFetch for CountingFetch {
-        fn get(&self, _request: &FetchRequest) -> Result<FetchResponse, FetchError> {
+        fn get(
+            &self,
+            _permit: &meeting_core::egress::Permit,
+            _request: &FetchRequest,
+        ) -> Result<FetchResponse<'_>, FetchError> {
             self.0.set(self.0.get() + 1);
             Err(FetchError::Connection)
         }
@@ -410,6 +441,205 @@ mod tests {
         assert_eq!(json["state"], "ok");
     }
 
+    #[test]
+    fn refusals_make_no_request() {
+        let env = Env::new();
+        let unknown = env
+            .download("https://bad.invalid/file", true, true)
+            .unwrap_err();
+        assert_eq!(unknown.code, ErrorCode::InvalidInput);
+        assert_eq!(unknown.message, "Unknown model: https://bad.invalid/file.");
+        let no_licence = env.download("sr", false, true).unwrap_err();
+        assert_eq!(no_licence.code, ErrorCode::InvalidInput);
+        assert_eq!(no_licence.message, "Accept the licence first.");
+        assert_eq!(env.download("sr", true, false), Ok(()));
+        let running = env.registry.begin("voice").unwrap();
+        let duplicate = env.download("enV", true, true).unwrap_err();
+        assert_eq!(duplicate.code, ErrorCode::InvalidInput);
+        assert_eq!(duplicate.message, "Already downloading.");
+        drop(running);
+        let meeting_env = Env::new();
+        let meeting = request_download_with(
+            "sr",
+            true,
+            &meeting_env.registry,
+            meeting_env.dir.path(),
+            &|| true,
+            |_| panic!("meeting refusal must precede dialog"),
+            |_job| panic!("meeting refusal must precede transfer"),
+        );
+        let meeting = meeting.unwrap_err();
+        assert_eq!(meeting.code, ErrorCode::MeetingRunning);
+        assert_eq!(meeting.message, "A meeting is running.");
+        assert_eq!(
+            env.fetch.0.get(),
+            0,
+            "refusals and declined confirmation make no request"
+        );
+        assert_eq!(meeting_env.fetch.0.get(), 0);
+    }
+
+    #[test]
+    fn a_session_after_the_confirmation_stops_before_any_request() {
+        let mut env = Env::new();
+        env.policy
+            .set_session_status(meeting_core::protocol::SessionStatus::Running);
+
+        let error = env.download("sr", true, true).unwrap_err();
+        assert_eq!(error.code, ErrorCode::MeetingRunning);
+        assert_eq!(error.message, "A meeting is running.");
+        assert_eq!(env.asked.get(), 1);
+        assert_eq!(env.fetch.0.get(), 0);
+    }
+
+    #[test]
+    fn a_confirmed_download_answers_a_download_result() {
+        let env = Env::new();
+        let error = env.download("sr", true, true).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ModelError);
+        assert_eq!(error.message, "Download failed: the connection failed.");
+        assert_eq!(env.fetch.0.get(), 1);
+    }
+
+    #[test]
+    fn voices_share_one_folder() {
+        let env = Env::new();
+        let mut folders = Vec::new();
+        for id in ["enV", "viV"] {
+            request_download_with(
+                id,
+                true,
+                &env.registry,
+                env.dir.path(),
+                &|| false,
+                |prompt| Some(native_confirm::confirmation_for_tests(&prompt.model_id)),
+                |job| {
+                    folders.push(job.pack_dir);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            folders,
+            [env.dir.path().join("voice"), env.dir.path().join("voice")]
+        );
+    }
+
+    #[test]
+    fn each_cause_has_one_sentence() {
+        let causes = [
+            (DownloadFailure::Connection, "the connection failed"),
+            (
+                DownloadFailure::ServerError,
+                "the server answered with an error",
+            ),
+            (DownloadFailure::HostNotAllowed, "the host is not allowed"),
+            (DownloadFailure::NotHttps, "the link does not use https"),
+            (DownloadFailure::TooManyRedirects, "too many redirects"),
+            (
+                DownloadFailure::ChecksumMismatch,
+                "the file did not match its checksum",
+            ),
+            (DownloadFailure::TooLarge, "the file is too large"),
+            (DownloadFailure::DiskWrite, "the disk write failed"),
+        ];
+        let mut actual = Vec::new();
+        for (cause, _) in causes {
+            let env = Env::new();
+            let result = request_download_with(
+                "sr",
+                true,
+                &env.registry,
+                env.dir.path(),
+                &|| false,
+                |_| Some(native_confirm::confirmation_for_tests("sr")),
+                move |_| Err(ModelError::from(cause)),
+            );
+            let error = result.unwrap_err();
+            actual.push((error.code, error.message));
+        }
+        let expected = causes
+            .iter()
+            .map(|(_, sentence)| {
+                (
+                    ErrorCode::ModelError,
+                    format!("Download failed: {sentence}."),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+
+        let env = Env::new();
+        let raw_io = request_download_with(
+            "sr",
+            true,
+            &env.registry,
+            env.dir.path(),
+            &|| false,
+            |_| Some(native_confirm::confirmation_for_tests("sr")),
+            |_| Err(ModelError::Io(std::io::Error::other("disk error"))),
+        )
+        .unwrap_err();
+        assert_eq!(raw_io.code, ErrorCode::ModelError);
+        assert_eq!(raw_io.message, "Download failed: the disk write failed.");
+    }
+
+    #[test]
+    fn meeting_and_cancel_results() {
+        let env = Env::new();
+        let meeting = request_download_with(
+            "sr",
+            true,
+            &env.registry,
+            env.dir.path(),
+            &|| false,
+            |_| Some(native_confirm::confirmation_for_tests("sr")),
+            |_| Err(ModelError::from(DownloadFailure::MeetingRunning)),
+        );
+        let cancel = request_download_with(
+            "sr",
+            true,
+            &env.registry,
+            env.dir.path(),
+            &|| false,
+            |_| Some(native_confirm::confirmation_for_tests("sr")),
+            |_| Err(ModelError::from(DownloadFailure::Cancelled)),
+        );
+        let meeting = meeting.map_err(|error| (error.code, error.message));
+        assert_eq!(
+            (meeting, cancel),
+            (
+                Err((
+                    ErrorCode::MeetingRunning,
+                    "A meeting is running.".to_string()
+                )),
+                Ok(())
+            )
+        );
+    }
+
+    #[test]
+    fn model_error_contract_fixture() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/ipc/ipc_error_model_error.json");
+        let expected: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
+        assert_eq!(expected["code"], "MODEL_ERROR");
+        assert_eq!(
+            expected["message"],
+            "Download failed: the connection failed."
+        );
+        assert_eq!(
+            serde_json::to_value(IpcError::new(
+                ErrorCode::ModelError,
+                "Download failed: the connection failed."
+            ))
+            .unwrap(),
+            expected
+        );
+    }
+
     // ---- the dialog is asked once, after the checks ----
 
     #[test]
@@ -465,22 +695,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_confirmed_download_still_stops_at_the_missing_downloader() {
-        for id in IDS {
-            let env = Env::new();
-            let err = env.download(id, true, true).unwrap_err();
-            assert_eq!(err.code, ErrorCode::NotImplemented, "id {id:?}");
-            let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../fixtures/ipc/ipc_error_not_implemented.json");
-            let expected: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(fixture).unwrap()).unwrap();
-            assert_eq!(serde_json::to_value(&err).unwrap(), expected, "id {id:?}");
-            assert_eq!(env.fetch.0.get(), 0, "the stub makes no fetch call");
-            assert!(!env.registry.is_running("voice"), "id {id:?}: pack freed");
-        }
-    }
-
     // ---- cancel ----
 
     #[test]
@@ -509,9 +723,9 @@ mod tests {
                         // that never reached the flag ends the test in failure, not in a hang.
                         release_rx.recv().unwrap();
                         if job.token.is_cancelled() {
-                            Err(ModelError::Cancelled)
+                            Err(DownloadFailure::Cancelled.into())
                         } else {
-                            Err(ModelError::NotImplemented("the cancel never arrived"))
+                            Err(DownloadFailure::Connection.into())
                         }
                     },
                 )
@@ -734,7 +948,7 @@ mod tests {
                     job.pack_dir.clone(),
                     job.confirmation.model_id().to_string(),
                 ));
-                Err(ModelError::NotImplemented("test"))
+                Err(DownloadFailure::Connection.into())
             },
         );
         let (dir, confirmed) = seen.take().unwrap();

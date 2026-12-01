@@ -15,6 +15,7 @@ pub enum ErrorCode {
     MeetingRunning,
     NoMeeting,
     InvalidInput,
+    ModelError,
     /// An accepted start could not load the speech engines or open the microphone.
     StartFailed,
 }

@@ -3,7 +3,7 @@
 ```text
 Cargo.toml                 Rust workspace; every crate below is a member
 crates/
-  meeting-core/            protocol, session states, coordinator, policy gate, start-check input rules
+  meeting-core/            protocol, session states, coordinator, policy gate, egress guard and only HTTP client, start-check input rules
   audio-io/                devices, device list, setup report, readiness probe, capture plan, topology planner, microphone capture, callback guards, output, ring buffer, resampler
     src/device_list.rs       reads the device list with one fixed system tool, sorts devices into kinds
     src/setup_report.rs      the eight setup items with typed fixes and the Bluetooth warning
@@ -29,7 +29,7 @@ crates/
     src/journal.rs           append-only event journal
     src/files.rs             link resolution, file modes, the refused empty-file state, log truncation
   summary-jobs/            job queue, citation check, question answerer
-  model-store/             compiled-in model table (manifest.rs), size and checksum checks, download gate, one-download-per-pack registry
+  model-store/             compiled-in model table (manifest.rs), pack downloads with redirect rules, size and checksum checks, partial-file cleanup and receipts, one-download-per-pack registry
   settings/                settings values, apply timing, hotkeys
   diagnostics/             log events, redaction
   workspace-notes/         notes, tasks, export, auto-delete (E1)

@@ -27,8 +27,7 @@
 //! model found by id in the compiled-in table (`entry_for`): the webview never
 //! supplies a URL.
 
-use meeting_core::egress::HttpFetch;
-use meeting_core::policy::{EgressDenied, PrivacyPolicy, Provider};
+use meeting_core::policy::EgressDenied;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom};
@@ -38,9 +37,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
 mod checked;
+mod download;
 mod manifest;
+mod receipt;
 
 pub use checked::{check_pack, PackCheck, Sha256Hasher};
+pub use download::{download_pack, DownloadFailure, MAX_REDIRECTS};
 pub use manifest::{ModelEntry, ModelFile, Pack};
 
 #[derive(Debug, Error)]
@@ -63,10 +65,8 @@ pub enum ModelError {
     ChecksumMismatch { expected: String, actual: String },
     #[error("io: {0}")]
     Io(#[from] io::Error),
-    #[error("the download was cancelled")]
-    Cancelled,
-    #[error("not implemented: {0}")]
-    NotImplemented(&'static str),
+    #[error(transparent)]
+    Download(#[from] DownloadFailure),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +154,11 @@ impl OwnerConfirmation {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn confirmation_for_tests(model_id: &str) -> OwnerConfirmation {
+    OwnerConfirmation::from_native_dialog(model_id)
+}
+
 fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -204,64 +209,19 @@ fn https_host(url: &str) -> Result<String, ModelError> {
     Ok(host.to_string())
 }
 
-/// The remote host that serves a model, as an egress-guard provider.
-pub fn host_provider(spec: &ModelSpec) -> Result<Provider, ModelError> {
-    Ok(Provider::remote(https_host(&spec.url)?))
-}
-
-/// A download may start only when the owner confirmed this model in the native
-/// dialog (`confirmation` is `Some` and names `spec.id`), the url is https, and
-/// the policy's model-host allow list has this host. The request carries no
-/// user data, so it never asks the policy for a data-kind consent.
-///
-/// This checks the first url only. The downloader must call `check_redirect`
-/// for every redirect hop before it follows it.
-pub fn may_download(
-    confirmation: Option<&OwnerConfirmation>,
-    policy: &PrivacyPolicy,
-    spec: &ModelSpec,
-) -> Result<(), ModelError> {
-    let confirmation = confirmation.ok_or(ModelError::NotClicked)?;
-    if confirmation.model_id() != spec.id {
-        return Err(ModelError::ConfirmationForOtherModel {
-            confirmed: confirmation.model_id().to_string(),
-            wanted: spec.id.clone(),
-        });
-    }
-    let host = host_provider(spec)?;
-    policy.check_model_download(host.id())?;
-    Ok(())
-}
-
-/// Check one redirect hop of a download: the same https and allow-list rule as
-/// `may_download`, applied to `next_url`. A server on an allowed host can send
-/// the client anywhere, so the downloader must call this for every hop (and
-/// stop after a small fixed number of hops) before it follows a `Location`.
-/// `from_spec` names the download this hop belongs to; the verdict depends only
-/// on `next_url` and the policy.
-pub fn check_redirect(
-    policy: &PrivacyPolicy,
-    _from_spec: &ModelSpec,
-    next_url: &str,
-) -> Result<(), ModelError> {
-    let host = https_host(next_url)?;
-    policy.check_model_download(&host)?;
-    Ok(())
-}
-
 /// The models of the compiled-in table, in Setup order. The webview and the
 /// settings never supply a url: this table is the only source (ADR 0012).
 pub fn entries() -> &'static [ModelEntry] {
     manifest::ENTRIES
 }
 
-/// The packs of the compiled-in table. The downloader (M1-04.4) walks them.
+/// The packs of the compiled-in table, walked by the model-store downloader.
 pub fn packs() -> &'static [Pack] {
     manifest::PACKS
 }
 
-/// The hosts a download may contact (`PINNED_HOSTS`). The downloader (M1-04.4)
-/// checks every redirect hop against them.
+/// The hosts the shell adds to the model-download policy. The egress guard
+/// checks each request, including redirects, against that policy.
 pub fn pinned_hosts() -> &'static [&'static str] {
     manifest::PINNED_HOSTS
 }
@@ -394,9 +354,9 @@ impl Drop for DownloadGuard<'_> {
     }
 }
 
-/// Remove every file whose name ends in `.part` under `dir`. A cancelled
-/// download leaves no partial file (A-2); M1-04.4 calls this for a failed one too. A folder that does not exist is
-/// fine; finished files stay.
+/// Remove every file whose name ends in `.part` under `dir`. Both a cancelled
+/// download and a failed download leave no partial file; a new download of the
+/// pack calls this first. A folder that does not exist is fine; finished files stay.
 pub fn remove_partial_files(dir: &Path) -> io::Result<()> {
     // A pack folder that is a symlink leads somewhere that is not ours to clean.
     if std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -423,25 +383,9 @@ pub fn remove_partial_files(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Fetch a model to `dest`. Stub: the transfer is M1-04.4. The gate runs first,
-/// so a missing or wrong confirmation is refused before anything else. The stub
-/// makes no fetch call.
-pub fn download(
-    spec: &ModelSpec,
-    confirmation: Option<OwnerConfirmation>,
-    policy: &PrivacyPolicy,
-    _fetch: &dyn HttpFetch,
-    _dest: &Path,
-) -> Result<(), ModelError> {
-    may_download(confirmation.as_ref(), policy, spec)?;
-    Err(ModelError::NotImplemented("download"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meeting_core::egress::{FetchError, FetchRequest, FetchResponse, HttpFetch};
-    use meeting_core::protocol::DataKind;
     use std::cell::Cell;
 
     const GOOD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -516,11 +460,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
-    }
-
-    /// The owner's confirmation for the model that `spec()` describes.
-    fn click() -> OwnerConfirmation {
-        OwnerConfirmation::from_native_dialog("small-model")
     }
 
     /// Hex of the file content, read from the handle. With a 32-byte file it is
@@ -676,164 +615,6 @@ mod tests {
         ));
     }
 
-    fn consenting_policy() -> PrivacyPolicy {
-        let mut p = PrivacyPolicy::local_only();
-        p.set_local_only(false);
-        p.allow_model_host("models.example.com").unwrap();
-        p
-    }
-
-    fn local_only_policy() -> PrivacyPolicy {
-        let mut p = PrivacyPolicy::local_only();
-        p.allow_model_host("models.example.com").unwrap();
-        p
-    }
-
-    #[test]
-    fn download_without_a_click_is_refused() {
-        // Even when the policy would allow the host.
-        assert!(matches!(
-            may_download(None, &consenting_policy(), &spec()),
-            Err(ModelError::NotClicked)
-        ));
-    }
-
-    #[test]
-    fn download_after_a_click_and_allowed_host_is_allowed() {
-        assert!(may_download(Some(&click()), &consenting_policy(), &spec()).is_ok());
-    }
-
-    #[test]
-    fn local_only_mode_allows_an_owner_started_download_from_an_allowed_host() {
-        assert!(may_download(Some(&click()), &local_only_policy(), &spec()).is_ok());
-    }
-
-    #[test]
-    fn no_click_is_refused_in_local_only_mode_too() {
-        assert!(matches!(
-            may_download(None, &local_only_policy(), &spec()),
-            Err(ModelError::NotClicked)
-        ));
-    }
-
-    #[test]
-    fn host_not_on_the_list_is_refused_after_a_click() {
-        let mut open = PrivacyPolicy::local_only();
-        open.set_local_only(false);
-        for policy in [PrivacyPolicy::local_only(), open] {
-            assert!(matches!(
-                may_download(Some(&click()), &policy, &spec()),
-                Err(ModelError::Egress(EgressDenied::ModelHostNotAllowed(_)))
-            ));
-        }
-        let mut other = spec();
-        other.url = "https://elsewhere.example.org/small.bin".into();
-        assert!(matches!(
-            may_download(Some(&click()), &local_only_policy(), &other),
-            Err(ModelError::Egress(EgressDenied::ModelHostNotAllowed(_)))
-        ));
-    }
-
-    #[test]
-    fn revoked_host_is_refused() {
-        let mut p = local_only_policy();
-        p.revoke_model_host("models.example.com");
-        assert!(matches!(
-            may_download(Some(&click()), &p, &spec()),
-            Err(ModelError::Egress(EgressDenied::ModelHostNotAllowed(_)))
-        ));
-    }
-
-    #[test]
-    fn an_allowed_model_host_does_not_open_user_data() {
-        let policy = local_only_policy();
-        let host = host_provider(&spec()).unwrap();
-        assert!(policy.check(&host, DataKind::Text).is_err());
-        assert!(policy.check(&host, DataKind::Audio).is_err());
-    }
-
-    #[test]
-    fn plain_http_is_refused() {
-        let mut s = spec();
-        s.url = "http://models.example.com/small.bin".into();
-        assert!(matches!(
-            may_download(Some(&click()), &consenting_policy(), &s),
-            Err(ModelError::InsecureUrl(_))
-        ));
-    }
-
-    #[test]
-    fn host_is_read_from_the_url() {
-        let mut s = spec();
-        s.url = "https://models.example.com:8443?x=1".into();
-        assert_eq!(host_provider(&s).unwrap().id(), "models.example.com:8443");
-        s.url = "https:///path".into();
-        assert!(matches!(host_provider(&s), Err(ModelError::NoHost(_))));
-    }
-
-    #[test]
-    fn a_redirect_inside_the_allow_list_is_allowed() {
-        assert!(check_redirect(
-            &local_only_policy(),
-            &spec(),
-            "https://models.example.com/mirror/small.bin?token=1"
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn a_redirect_from_an_allowed_host_to_a_disallowed_host_is_refused() {
-        let policy = local_only_policy();
-        // The first url passes the gate, the hop target does not.
-        assert!(may_download(Some(&click()), &policy, &spec()).is_ok());
-        assert!(matches!(
-            check_redirect(&policy, &spec(), "https://cdn.elsewhere.example.org/small.bin"),
-            Err(ModelError::Egress(EgressDenied::ModelHostNotAllowed(h)))
-                if h == "cdn.elsewhere.example.org"
-        ));
-    }
-
-    #[test]
-    fn a_redirect_to_http_is_refused_even_on_an_allowed_host() {
-        assert!(matches!(
-            check_redirect(
-                &consenting_policy(),
-                &spec(),
-                "http://models.example.com/small.bin"
-            ),
-            Err(ModelError::InsecureUrl(_))
-        ));
-    }
-
-    #[test]
-    fn a_redirect_cannot_hide_the_host_behind_user_info_or_a_missing_host() {
-        let policy = local_only_policy();
-        for next in [
-            "https://models.example.com@evil.example.org/x.bin",
-            "https://models.example.com.evil.example.org/x.bin",
-            "ftp://models.example.com/x.bin",
-            "//models.example.com/x.bin",
-            "/relative/x.bin",
-        ] {
-            assert!(
-                check_redirect(&policy, &spec(), next).is_err(),
-                "{next} must be refused"
-            );
-        }
-        assert!(matches!(
-            check_redirect(&policy, &spec(), "https:///x.bin"),
-            Err(ModelError::NoHost(_))
-        ));
-    }
-
-    #[test]
-    fn a_host_revoked_during_a_download_is_refused_on_the_next_hop() {
-        let mut p = local_only_policy();
-        assert!(check_redirect(&p, &spec(), "https://models.example.com/a").is_ok());
-        p.revoke_model_host("models.example.com");
-        assert!(check_redirect(&p, &spec(), "https://models.example.com/b").is_err());
-    }
-
     fn model_entry(id: &'static str) -> ModelEntry {
         ModelEntry {
             id,
@@ -851,16 +632,6 @@ mod tests {
         assert!(entry_in(&table, "Large-Model").is_none());
         assert!(entry_in(&table, "large").is_none());
         assert!(entry_in(&table, "https://models.example.com/files/small.bin").is_none());
-    }
-
-    /// A fetch that fails the test when it is used: the stub downloader must not
-    /// reach for the network.
-    struct NoFetch;
-
-    impl HttpFetch for NoFetch {
-        fn get(&self, _request: &FetchRequest) -> Result<FetchResponse, FetchError> {
-            panic!("the stub downloader must make no fetch call");
-        }
     }
 
     /// A folder in the temp dir that is removed on drop.
@@ -1003,20 +774,6 @@ mod tests {
     }
 
     #[test]
-    fn download_is_a_stub() {
-        assert!(matches!(
-            download(
-                &spec(),
-                Some(click()),
-                &consenting_policy(),
-                &NoFetch,
-                Path::new("m.bin")
-            ),
-            Err(ModelError::NotImplemented(_))
-        ));
-    }
-
-    #[test]
     fn the_checked_file_is_still_the_checked_file_after_the_path_is_swapped() {
         use std::io::Read;
         let good = [b'A'; 32];
@@ -1066,45 +823,6 @@ mod tests {
         assert!(matches!(
             verify(&spec(), &FakeHasher::new(GOOD), &gone),
             Err(ModelError::Io(_))
-        ));
-    }
-
-    #[test]
-    fn a_confirmation_for_another_model_is_refused() {
-        let other = OwnerConfirmation::from_native_dialog("large-model");
-        assert_eq!(other.model_id(), "large-model");
-        assert!(matches!(
-            may_download(Some(&other), &consenting_policy(), &spec()),
-            Err(ModelError::ConfirmationForOtherModel { confirmed, wanted })
-                if confirmed == "large-model" && wanted == "small-model"
-        ));
-    }
-
-    #[test]
-    fn download_without_a_confirmation_is_refused_before_the_stub_answer() {
-        assert!(matches!(
-            download(
-                &spec(),
-                None,
-                &consenting_policy(),
-                &NoFetch,
-                Path::new("m.bin")
-            ),
-            Err(ModelError::NotClicked)
-        ));
-    }
-
-    #[test]
-    fn download_with_a_confirmation_but_a_host_off_the_list_is_refused() {
-        assert!(matches!(
-            download(
-                &spec(),
-                Some(click()),
-                &PrivacyPolicy::local_only(),
-                &NoFetch,
-                Path::new("m.bin")
-            ),
-            Err(ModelError::Egress(EgressDenied::ModelHostNotAllowed(_)))
         ));
     }
 }
