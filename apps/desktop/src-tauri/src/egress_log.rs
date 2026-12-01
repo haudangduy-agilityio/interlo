@@ -24,6 +24,9 @@ impl StderrEgressLog<io::Stderr> {
 
 impl<W: Write> EgressLog for StderrEgressLog<W> {
     fn record(&self, event: LogEvent) {
+        // Only the redacted export is written. An event that cannot be exported, or
+        // a line that cannot be written, is dropped: standard error is the only
+        // sink, and the refusal that the caller gets does not change.
         if let Ok(line) = export_json_lines(&[event], false) {
             let mut writer = self
                 .writer

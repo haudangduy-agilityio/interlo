@@ -86,6 +86,8 @@ where
                 .map_err(|_| DownloadFailure::DiskWrite.into())
         });
     if result.is_err() {
+        // The download error is the one to report. A `.part` file that stays here
+        // is removed at the next start of the pack, which fails if it cannot.
         let _ = crate::remove_partial_files(dest);
     }
     result
@@ -1325,14 +1327,38 @@ mod tests {
 
     #[test]
     fn a_failed_write_or_rename_ends_closed() {
+        // The rename fails: a folder that is larger than the table size sits at
+        // the final name of the second file.
         let temp = TempDir::new();
         std::fs::create_dir(temp.path().join("weights.bin")).unwrap();
-        let fetch = FakeFetch::new([reply(200, None)]);
+        let fetch = FakeFetch::new([reply(200, None), reply(200, None)]);
         assert_cause(
-            run(&PACK, &fetch, temp.path(), policy),
+            run(&TWO_PACK, &fetch, temp.path(), policy),
             "the disk write failed",
         );
+        assert_eq!(fetch.calls().len(), 2);
+        assert_eq!(
+            std::fs::read(temp.path().join("ready.bin")).unwrap(),
+            b"abc"
+        );
         assert!(!temp.path().join("weights.bin.part").exists());
+        assert!(!temp.path().join(".receipt.json").exists());
+    }
+
+    #[test]
+    fn a_part_file_that_cannot_be_created_ends_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new();
+        let folder = temp.path().join("sub");
+        std::fs::create_dir(&folder).unwrap();
+        let mode = |bits| std::fs::Permissions::from_mode(bits);
+        std::fs::set_permissions(&folder, mode(0o555)).unwrap();
+        let fetch = FakeFetch::new([reply(200, None)]);
+        let result = run(&NESTED_PACK, &fetch, temp.path(), policy);
+        std::fs::set_permissions(&folder, mode(0o755)).unwrap();
+        assert_cause(result, "the disk write failed");
+        assert_eq!(fetch.calls().len(), 1);
+        assert!(!folder.join("weights.bin.part").exists());
         assert!(!temp.path().join(".receipt.json").exists());
     }
 
