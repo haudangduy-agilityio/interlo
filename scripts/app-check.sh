@@ -19,6 +19,12 @@
 #   scripts/app-check.sh evidence        SUMMARY.md and SHA256SUMS
 #   scripts/app-check.sh override-guard  refuses an environment that overrides the release profile
 #
+# The real database: every launch (window, idle, telex) gets a new temporary home folder,
+# passed as HOME, which is removed when the launch ends. The app must make its database there,
+# and the database paths under the real home folder must be as the prereq step found them
+# (metadata only; no file is opened). This detects a launch that used the real home, it does
+# not prevent it. See $EVID/08-isolation.txt.
+#
 # Evidence: every step writes its raw output into $APP_CHECK_EVIDENCE (default
 # docs/m0/M0b-01/evidence). Nothing is summarised away: the raw files carry the
 # timestamps, pids and command lines, SUMMARY.md only quotes them and SHA256SUMS
@@ -53,6 +59,13 @@ KEY_DELAY_MS=120
 TYPING_ATTEMPTS=8
 TAURI_MANIFEST="apps/desktop/src-tauri/Cargo.toml"
 SELF="$ROOT/scripts/app-check.sh"
+REAL_HOME="$HOME"
+HOME_PREFIX="interlo-app-check-home."
+DATA_RELATIVE="Library/Application Support/Interlo"
+DB_RELATIVE="$DATA_RELATIVE/interlo.db"
+DB_DEADLINE_MS=10000
+# The name of the running step that launches the app; empty in the other steps.
+ISOLATION_STEP=""
 
 # The limits are starting guesses (window within 60 s, 1200 by 780 points). Memory
 # gets no pass line because it is a baseline: the readings must exist and their
@@ -92,7 +105,7 @@ iso() { date '+%Y-%m-%dT%H:%M:%S%z'; }
 sleep_until_ms() { perl -MTime::HiRes=sleep,time -e 'my $d = $ARGV[0] / 1000 - time; sleep($d) if $d > 0' "$1"; }
 # Shortens the home directory to ~ in the command lines and logs that pass through it
 # (the evidence files also carry the local screenshot paths, which name the user).
-redact() { sed "s#$HOME#~#g"; }
+redact() { sed "s#$REAL_HOME#~#g"; }
 
 # ---------------------------------------------------------------- pure helpers
 
@@ -225,6 +238,169 @@ assert_text_only() { # dir
 
 rss_values() { sed -n 's/.*rss_kb=\([0-9][0-9]*\)$/\1/p' "$1"; }
 
+# ------------------------------------------------------------------ real database
+
+# One line about a path, read with stat only. A path that does not exist is "absent"; any other
+# error returns 1, so that a path that cannot be read never counts as absent. For a link the
+# line also gives the target and what it reaches.
+describe_path() { # label path
+  local label="$1" path="$2" values reached target
+  if ! values="$(LC_ALL=C stat -f '%HT|%z|%Fm|%Fc' "$path" 2>&1)"; then
+    case "$values" in
+      *"No such file or directory") values="absent" ;;
+      *)
+        echo "cannot read $label: ${values##*: }" >&2
+        return 1
+        ;;
+    esac
+  elif [ -L "$path" ]; then
+    target="$(readlink "$path")" || return 1
+    if ! reached="$(LC_ALL=C stat -L -f '%HT|%z|%Fm|%Fc' "$path" 2>&1)"; then
+      case "$reached" in
+        *"No such file or directory") reached="absent" ;;
+        *)
+          echo "cannot read the target of $label: ${reached##*: }" >&2
+          return 1
+          ;;
+      esac
+    fi
+    values="$values; target $target: $reached"
+  fi
+  echo "$label: $values" | redact
+}
+
+# The data folder under the real home and the database files in it.
+real_db_state() {
+  local rel
+  for rel in "$DATA_RELATIVE" "$DB_RELATIVE" "$DB_RELATIVE-wal" "$DB_RELATIVE-shm" "$DB_RELATIVE-journal"; do
+    describe_path "~/$rel" "$REAL_HOME/$rel" || return 1
+  done
+}
+
+record_real_db() {
+  local state
+  state="$(real_db_state)" || fail "the metadata of the real database paths cannot be read"
+  mkdir -p "$OUT"
+  printf '%s\n' "$state" >"$OUT/real-db.before"
+}
+
+# Prints why and returns 1 when a real database path is not as the baseline says.
+assert_real_db_unchanged() {
+  local before="$OUT/real-db.before" now
+  [ -f "$before" ] || {
+    echo "no baseline of the real database paths: run the prereq step first"
+    return 1
+  }
+  now="$(real_db_state 2>&1)" || {
+    echo "the real database paths cannot be compared: $now"
+    return 1
+  }
+  [ "$now" != "$(cat "$before")" ] || return 0
+  echo "the real database changed:"
+  diff "$before" <(printf '%s\n' "$now") | grep '^[<>]' || true
+  return 1
+}
+
+# ------------------------------------------------------------------ temporary home
+
+# One evidence line about the isolation, with the real home shown as ~.
+isolation_note() { # text
+  [ -d "$EVID" ] || return 0
+  echo "RESULT: $1" | redact >>"$EVID/08-isolation.txt"
+}
+
+physical() { (cd "$1" 2>/dev/null && pwd -P) || echo "$1"; }
+temp_root() { (cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P); }
+
+# Makes the home folder of one launch, records it in $OUT/launch.home and prints it.
+new_launch_home() {
+  local root place home
+  root="$(temp_root)" || fail "no temporary home: the system temporary folder ${TMPDIR:-/tmp} cannot be entered"
+  case "$root/" in
+    "$(physical "$ROOT")"/*) fail "no temporary home: $root is inside the checkout" ;;
+  esac
+  for place in Desktop Documents Downloads; do
+    case "$root/" in
+      "$(physical "$REAL_HOME")/$place"/*) fail "no temporary home: $root is under $place, which macOS protects" ;;
+    esac
+  done
+  home="$(mktemp -d "$root/${HOME_PREFIX}XXXXXX")" || fail "no temporary home: mktemp could not make a folder under $root"
+  printf '%s\n' "$home" >"$OUT/launch.home"
+  echo "$home"
+}
+
+# Removes the recorded home folder. It removes only a folder that new_launch_home can have made:
+# directly under the system temporary folder, with the prefix, and not a link.
+discard_launch_home() {
+  local marker="$OUT/launch.home" home what
+  [ -f "$marker" ] || return 0
+  home="$(cat "$marker")"
+  if [ -e "$home" ] || [ -L "$home" ]; then
+    if [ -L "$home" ] || [ "$(dirname "$home")" != "$(temp_root)" ] || [[ "${home##*/}" != "$HOME_PREFIX"* ]]; then
+      echo "FAIL: $marker names $home, which this check did not make: nothing is removed; remove that folder and the marker by hand" >&2
+      return 1
+    fi
+    if [ -f "$home/$DB_RELATIVE" ]; then
+      what="database appeared ($(stat -f %z "$home/$DB_RELATIVE") bytes)"
+    elif [ -f "$OUT/launch.ended" ]; then
+      what="the process ended before the database appeared"
+    else
+      what="no database appeared"
+    fi
+    rm -rf -- "$home" 2>/dev/null || true
+    if [ -e "$home" ]; then
+      echo "FAIL: the temporary home $home could not be removed" >&2
+      return 1
+    fi
+    [ -z "$ISOLATION_STEP" ] || isolation_note "$ISOLATION_STEP: temporary home $home; $what; folder removed"
+  fi
+  rm -f "$marker" "$OUT/launch.ended"
+}
+
+# 0: the database is there. $EXIT_APP_ENDED: the app ended first. 1: neither within the limit.
+wait_for_database() { # home pid
+  local db="$1/$DB_RELATIVE" deadline
+  deadline=$(($(now_ms) + DB_DEADLINE_MS))
+  while [ ! -f "$db" ]; do
+    if [ "$(app_pid)" != "$2" ]; then
+      [ -f "$db" ] && return 0
+      return "$EXIT_APP_ENDED"
+    fi
+    [ "$(now_ms)" -lt "$deadline" ] || return 1
+    sleep 0.1
+  done
+}
+
+signal_traps() {
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+}
+
+# The end of a step that launches the app: no app, no temporary home, the real database
+# unchanged. It runs from the EXIT trap and never calls exit 0: in bash 3.2 $? reads 0 in that
+# trap after a signal that has no trap of its own.
+end_launch_step() { # exit_status_of_the_step
+  local status="$1" bad=0 msg
+  trap - EXIT
+  stop_app || bad=1
+  if msg="$(assert_real_db_unchanged)"; then
+    isolation_note "$ISOLATION_STEP: real database paths: unchanged"
+  else
+    echo "FAIL: $msg" >&2
+    isolation_note "$ISOLATION_STEP: $msg"
+    bad=1
+  fi
+  [ "$bad" -eq 0 ] || exit 1
+  [ "$status" -eq 0 ] || exit "$status"
+}
+
+begin_launch_step() { # name
+  ISOLATION_STEP="$1"
+  trap 'end_launch_step "$?"' EXIT
+  signal_traps
+}
+
 # ------------------------------------------------------------------ process helpers
 
 # Pid of the process whose command is exactly the app binary.
@@ -234,17 +410,25 @@ app_pids() {
 
 app_pid() { app_pids | sed -n 1p; }
 
-# Ends every process whose command is exactly the app binary, by pid. The path is
-# compared as a string and never used as a pattern, so another worktree's app is safe.
+# Ends every process whose command is exactly the app binary, by pid, then removes the home
+# folder of the launch. The path is compared as a string and never used as a pattern, so
+# another worktree's app is safe. Returns 1 when the app or the folder stays.
 stop_app() {
   local pid i
   for pid in $(app_pids); do kill "$pid" 2>/dev/null || true; done
   for i in 1 2 3 4 5 6 7 8 9 10; do
-    [ -z "$(app_pid)" ] && return 0
+    [ -z "$(app_pid)" ] && break
     sleep 0.5
   done
-  for pid in $(app_pids); do kill -9 "$pid" 2>/dev/null || true; done
-  sleep 1
+  if [ -n "$(app_pid)" ]; then
+    for pid in $(app_pids); do kill -9 "$pid" 2>/dev/null || true; done
+    sleep 1
+  fi
+  [ -z "$(app_pid)" ] || {
+    echo "FAIL: the app of this checkout still runs after kill -9" >&2
+    return 1
+  }
+  discard_launch_home
 }
 
 # Pids of every WebKit helper process on the machine, one per line.
@@ -267,19 +451,38 @@ helper_pids() { comm -13 "$OUT/webkit.before" <(webkit_pids); }
 
 all_pids() { { tree_pids "$1"; helper_pids; } | sort -un | tr '\n' ',' | sed 's/,$//'; }
 
+# The only launch of the app: each one gets a new temporary home, and the app must make its
+# database there. Prints the pid. Callers write `pid="$(launch_app)" || return $?`, because
+# a caller under `||` runs without `set -e`.
 launch_app() {
   mkdir -p "$OUT"
-  stop_app
+  stop_app || fail "the last launch could not be cleaned up"
+  local home i pid="" status=0
+  home="$(new_launch_home)" || exit 1
   webkit_pids >"$OUT/webkit.before"
   now_ms >"$OUT/launch.t0"
-  open -n "$APP"
-  local i pid=""
+  open -n --env HOME="$home" "$APP" || {
+    stop_app || true
+    fail "open could not launch the app"
+  }
   for i in $(seq 1 100); do
     pid="$(app_pid)"
     [ -n "$pid" ] && break
     sleep 0.1
   done
-  [ -n "$pid" ] || fail "the app did not start within 10 s"
+  [ -n "$pid" ] || {
+    stop_app || true
+    fail "the app did not start within 10 s"
+  }
+  wait_for_database "$home" "$pid" || status=$?
+  case "$status" in
+    0) ;;
+    "$EXIT_APP_ENDED") : >"$OUT/launch.ended" ;;
+    *)
+      stop_app || true
+      fail "no database appeared under the temporary home $home within $((DB_DEADLINE_MS / 1000)) s: the app did not use it"
+      ;;
+  esac
   echo "$pid"
 }
 
@@ -315,7 +518,7 @@ step_override_guard() {
 step_prereq() {
   [ "$(uname -s)" = "Darwin" ] || blocked "this check runs on macOS only"
   local tool
-  for tool in cargo codesign security screencapture lsof ps pgrep swiftc perl sips awk nm shasum python3 git; do
+  for tool in cargo codesign security screencapture lsof ps pgrep swiftc perl sips awk nm shasum python3 git stat mktemp; do
     command -v "$tool" >/dev/null 2>&1 || blocked "$tool is not installed"
   done
   cargo tauri --version >/dev/null 2>&1 || blocked "the Tauri CLI is not installed (cargo install tauri-cli --version '^2' --locked)"
@@ -369,6 +572,8 @@ step_prereq() {
     echo "command: scripts/check.sh app"
     echo "screenshots are stored outside the repository: $SHOTS"
   } >"$EVID/meta.txt"
+  # Last, so that a blocked or failed run leaves the earlier baseline as it was.
+  record_real_db
   echo "tools, signing identity, window helper and Screen Recording: available"
   echo "evidence folder started: ${EVID#"$ROOT"/}/meta.txt"
 }
@@ -461,7 +666,7 @@ step_bundle() {
 # itself before both screenshots are taken; step_window records that and repeats it.
 window_attempt() {
   local log="$EVID/02-window-poll.log" pid start now elapsed info="" first="" id title w h epoch first_shot late_shot
-  pid="$(launch_app)"
+  pid="$(launch_app)" || return $?
   start="$(cat "$OUT/launch.t0")"
   {
     echo "# Window poll, every 100 ms, from the moment before open -n ($(iso))"
@@ -535,6 +740,7 @@ window_attempt() {
 # interrupted try is recorded with its partial log, and an app that ends every time fails.
 step_window() {
   local attempt rc interrupted="$EVID/02-interrupted-windows.log"
+  begin_launch_step window
   for attempt in 1 2 3; do
     rc=0
     window_attempt || rc=$?
@@ -551,7 +757,7 @@ step_window() {
 idle_launch() {
   local n="$1" pid i pids prev_pids="" raw lines t0 t tick total_sockets=0 samples=0
   local slog="$EVID/03-sockets-launch$n.log" rlog="$EVID/04-rss-launch$n.txt" values late=0
-  pid="$(launch_app)"
+  pid="$(launch_app)" || return $?
   t0="$(now_ms)"
   {
     echo "# Launch $n: socket samples every 1 s for ${IDLE_SECONDS} s ($(iso))"
@@ -627,6 +833,7 @@ idle_launch() {
 step_idle() {
   local n all=""
   local attempt rc interrupted="$EVID/03-interrupted-launches.log"
+  begin_launch_step idle
   for n in $(seq 1 "$IDLE_LAUNCHES"); do
     # A launch whose app process ends by itself is recorded and repeated (at most 3 tries):
     # an app that ends every time still fails the step.
@@ -739,7 +946,10 @@ copy_field() { # pid out_file log
 
 step_telex() {
   export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
-  local log="$EVID/07-telex-typing.log" pid orig_source saved_clip="$OUT/clipboard.saved" saved_hash rc info id shot
+  local pid saved_hash rc info id shot
+  # Not local: the EXIT traps of this step read them, and bash 5 drops the local variables
+  # before the trap runs when "set -e" ends the shell.
+  log="$EVID/07-telex-typing.log" orig_source="" saved_clip="$OUT/clipboard.saved"
   local field="$EVID/07-field.txt" sentence="$EVID/07-sentence.txt" wrong="$EVID/07-field-wrong-tone.txt" outp
   echo "NOTICE: the next step changes your input source and your clipboard for about a minute, brings the Interlo window to the front and types with synthetic key events. Do not use the keyboard or the mouse until it ends. Only the clipboard TEXT is restored (an image, a file or a concealed password marker is not): do not run it with a secret copied. To stop it, send SIGTERM or SIGINT to the whole process group."
   # Only this opt-in step needs Accessibility and the Telex input source.
@@ -756,9 +966,12 @@ step_telex() {
     blocked "the clipboard holds the marker text of an earlier killed run: copy your own text back first"
   fi
   orig_source="$("$INPUT_SOURCE" current)"
+  begin_launch_step typing
+  # Until the first change, the end of the step only removes the saved copy: pbcopy would
+  # replace a clipboard that holds no text.
+  trap 'rc=$?; rm -f "$saved_clip"; end_launch_step "$rc"' EXIT
   (umask 077 && pbpaste >"$saved_clip") || blocked "the clipboard could not be saved, so it could not be restored"
   saved_hash="$(shasum -a 256 <"$saved_clip" | cut -d' ' -f1)"
-  pid="$(launch_app)"
   # Restores the input source and the clipboard text, and says so in the log when a command fails.
   # The saved copy is deleted only when the clipboard was restored from it.
   restore_state() {
@@ -768,18 +981,18 @@ step_telex() {
     else
       echo "restore: pbcopy failed; the saved text stays in $saved_clip" >>"$log"
     fi
-    stop_app
+    stop_app || true
   }
-  # SIGINT and SIGTERM restore, then end the step: a trap that only restores would let the typing go on.
+  # A signal ends the step, and the EXIT trap restores: a trap that only restores would let
+  # the typing go on.
   on_signal() { # name exit_code
     echo "signal $1 received: restoring the input source and the clipboard, then stopping" >>"$log"
-    restore_state
-    trap - EXIT INT TERM
     exit "$2"
   }
-  trap restore_state EXIT
+  pid="$(launch_app)"
   trap 'on_signal INT 130' INT
   trap 'on_signal TERM 143' TERM
+  trap 'on_signal HUP 129' HUP
   {
     echo "# Typing check (AC-9, AC-10): the sentence is typed with synthetic key events through the built-in Vietnamese (Telex) input source ($(iso))"
     echo "# Nothing is set into the field directly: the keys below go through the system input method into the web view."
@@ -788,7 +1001,7 @@ step_telex() {
     echo "keys sent (key delay ${KEY_DELAY_MS} ms): $TELEX_KEYS"
     echo "recovery after a SIGKILL (it cannot be trapped): $INPUT_SOURCE select $orig_source; pbcopy < $saved_clip" | redact
   } >"$log"
-  echo "$INPUT_SOURCE select $orig_source; pbcopy < $saved_clip" >"$OUT/typing-recovery.txt"
+  [ "$(app_pid)" = "$pid" ] || fail "the app process ended before the typing started"
   # Wait for the window before anything is sent.
   local i
   for i in $(seq 1 600); do
@@ -799,6 +1012,9 @@ step_telex() {
   [ -n "$info" ] || fail "the app showed no window"
   id="$(echo "$info" | cut -f1)"
   sleep 2
+  # From here on the step changes the input source and the clipboard.
+  echo "$INPUT_SOURCE select $orig_source; pbcopy < $saved_clip" >"$OUT/typing-recovery.txt"
+  trap 'rc=$?; restore_state; end_launch_step "$rc"' EXIT
   "$INPUT_SOURCE" select "$TELEX_SOURCE" >>"$log" 2>&1 || blocked "the input source $TELEX_SOURCE could not be selected"
   echo "input source selected: $("$INPUT_SOURCE" current)" >>"$log"
 
@@ -869,7 +1085,8 @@ step_telex() {
 
   # 3. Put the input source and the clipboard back, then check that they are back.
   restore_state
-  trap - EXIT INT TERM
+  trap 'end_launch_step "$?"' EXIT
+  signal_traps
   {
     echo
     echo "# Restore"
@@ -886,6 +1103,24 @@ step_telex() {
 }
 
 # ------------------------------------------------------------ negative controls
+
+# The controls of the isolation rules: the comparison with the baseline, and the database check.
+database_controls() { # scratch_folder
+  local dir="$1/database" db rc outp
+  db="$dir/home/$DB_RELATIVE"
+  mkdir -p "$(dirname "$db")" "$dir/out" "$dir/empty"
+  printf 'x' >"$db"
+  rc=0
+  outp="$(REAL_HOME="$dir/home"; OUT="$dir/out"; record_real_db && assert_real_db_unchanged)" || rc=$?
+  control_record "database rule: an unchanged database against its baseline" accept "$rc" "${outp:-unchanged}"
+  printf 'y' >>"$db"
+  rc=0
+  outp="$(REAL_HOME="$dir/home"; OUT="$dir/out"; assert_real_db_unchanged)" || rc=$?
+  control_record "database rule: a database that grew by one byte" refuse "$rc" "$outp"
+  rc=0
+  outp="$(DB_DEADLINE_MS=200; app_pid() { echo 1; }; wait_for_database "$dir/empty" 1 2>&1)" || rc=$?
+  control_record "database check: a temporary home without a database" refuse:1 "$rc" "${outp:-no database}"
+}
 
 # control <name> <expected: refuse|accept> <exit code> <output>: records and checks one control.
 CONTROL_N=0
@@ -1053,6 +1288,9 @@ open(sys.argv[1], "wb").write(png)' "$tmp/withimage/shot.png"
   outp="$(assert_text_only "$tmp/withimage" 2>&1 | sed "s#$tmp/##g")" || rc=$?
   control_record "text-only rule: a folder with a PNG image" refuse "$rc" "$outp"
 
+  # 5c. The isolation rules: a changed real database and a launch without a database are refused.
+  database_controls "$tmp"
+
   # 6. The blocked path: a missing identity is BLOCKED, never a pass.
   rc=0
   outp="$(APP_CHECK_IDENTITY="No Such Identity" APP_CHECK_EVIDENCE="$tmp/evidence" bash "$SELF" prereq 2>&1)" || rc=$?
@@ -1077,6 +1315,9 @@ step_evidence() {
   date="$(sed -n 's/^date: //p' "$EVID/meta.txt")"
   [ -f "$EVID/05-negative-controls.txt" ] || fail "run the controls step first"
   assert_text_only "$EVID" || fail "an image or binary file is under the repository evidence folder (screenshots belong in $SHOTS)"
+  local isolation
+  isolation="$(assert_real_db_unchanged)" || fail "$isolation"
+  isolation_note "evidence: real database paths: unchanged"
 
   # Control for the checksum file: a changed file must break `shasum -c`.
   local tmp rc=0 outp
@@ -1106,7 +1347,7 @@ step_evidence() {
     echo
     echo "## Quoted result lines"
     echo
-    for f in 00-bundle.txt 01-build-flags.txt 02-window-poll.log 02-interrupted-windows.log $(for i in $(seq 1 "$IDLE_LAUNCHES"); do echo "03-sockets-launch$i.log"; done) 03-interrupted-launches.log $(for i in $(seq 1 "$IDLE_LAUNCHES"); do echo "04-rss-launch$i.txt"; done) 04-rss-all-launches.txt 05-negative-controls.txt 06-checksum-control.txt 07-telex-typing.log; do
+    for f in 00-bundle.txt 01-build-flags.txt 02-window-poll.log 02-interrupted-windows.log $(for i in $(seq 1 "$IDLE_LAUNCHES"); do echo "03-sockets-launch$i.log"; done) 03-interrupted-launches.log $(for i in $(seq 1 "$IDLE_LAUNCHES"); do echo "04-rss-launch$i.txt"; done) 04-rss-all-launches.txt 05-negative-controls.txt 06-checksum-control.txt 07-telex-typing.log 08-isolation.txt; do
       echo "- \`$f\`:"
       if [ -f "$EVID/$f" ]; then
         grep -E '^(RESULT|exit: 0|FLAGS)' "$EVID/$f" | sed 's/^/  > /' || true
