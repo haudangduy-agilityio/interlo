@@ -15,7 +15,7 @@ scripts/check.sh quick                      # fixture check, format, lint, unit 
 scripts/check.sh full                       # quick + UI build + shell build + hook tests (the gate)
 scripts/check.sh supply                     # dependency audit (needs: cargo install cargo-deny --locked); CI runs it in the check job and weekly (supply.yml)
 scripts/check.sh e2e                        # end-to-end journeys (out of the gate for now)
-scripts/check.sh app                        # the signed app: build flags, window, sockets, memory (needs an unlocked screen, Screen Recording for the app that runs it and the local signing identity; screenshots go to ../interlo-evidence/M0b-01, not into git)
+scripts/check.sh app                        # the signed app: build flags, window, sockets, memory (needs an unlocked screen, Screen Recording for the app that runs it and the local signing identity; screenshots go to ../interlo-evidence/M0b-01, not into git); each launch uses a temporary home folder, and the check fails when your database paths change
 scripts/check.sh app --typing               # the same, plus the Telex typing check (opt-in): it also needs Accessibility for the app that runs it and the Telex input source enabled; it sends key events to one pid and changes your input source and clipboard (text only is restored)
 cargo test --workspace                      # all Rust tests
 cargo test -p <crate>                       # one crate
@@ -37,16 +37,42 @@ terminal, so use a signed local bundle for the permission spikes (M0b-05).
 ## Checking the microphone permission in the app
 
 The permission belongs to the bundle only when it starts through `open`; a binary started
-from a shell is judged as the terminal app (M0b-05 finding 1).
+from a shell is judged as the terminal app (M0b-05 finding 1). The app opens its database
+at start, so a check starts it with a temporary home folder. Run the commands of this
+section in one terminal window.
 
-1. Build and sign the bundle: `scripts/app-check.sh bundle`.
-2. Reset the permission: `tccutil reset Microphone app.interlo.desktop`.
-3. Start it: `open target/release/bundle/macos/Interlo.app`. Answer the system dialog
-   (Allow, or Don't Allow).
-4. Leave the Setup screen and open it again: this runs a new `check_setup`. The call made
+1. Build and sign the bundle: `scripts/app-check.sh bundle`. Quit a running Interlo.
+2. Note the metadata of your database paths and make the temporary home. No file is opened.
+
+   For a link, the first line of a path names the link and its target, the second line
+   what the target holds.
+
+   ```bash
+   real_database() { for item in "" /interlo.db /interlo.db-wal /interlo.db-shm /interlo.db-journal; do file="$HOME/Library/Application Support/Interlo$item"; stat -f '%N %HT %z %Fm %Fc %Y' "$file" 2>&1; stat -L -f '%N %HT %z %Fm %Fc' "$file" 2>&1; done; }
+   APP_CHECK="$(mktemp -d)" && mkdir "$APP_CHECK/home" && real_database >"$APP_CHECK/before"
+   ```
+
+3. Reset the permission: `tccutil reset Microphone app.interlo.desktop`.
+4. Start a new instance with the temporary home. Answer the system dialog (Allow, or
+   Don't Allow).
+
+   ```bash
+   open -n --env HOME="${APP_CHECK:?}/home" target/release/bundle/macos/Interlo.app
+   ```
+
+5. Leave the Setup screen and open it again: this runs a new `check_setup`. The call made
    at start, while the dialog is open, can read `error`.
-5. Repeat from step 2 for the other answer. The `mic` row reads `ok`, or `missing` with a
-   refused permission; the app keeps running either way.
+6. Quit the app. Repeat from step 3 for the other answer. The `mic` row reads `ok`, or
+   `missing` with a refused permission; the app keeps running either way.
+7. After the app is closed, list the database under the temporary home, read the metadata
+   of your database paths again (`diff` prints nothing when they did not change), then
+   remove the temporary files.
+
+   ```bash
+   ls -l "${APP_CHECK:?}/home/Library/Application Support/Interlo/interlo.db"
+   real_database | diff "${APP_CHECK:?}/before" -
+   rm -rf "${APP_CHECK:?}"
+   ```
 
 ## Developer build with local models
 
