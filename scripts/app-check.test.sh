@@ -318,6 +318,14 @@ echo 4 >"$CASE/db-after"
 expect_equal "a database that appears later is accepted" 0 "$(FAKE_DB=0 case_status 'DB_DEADLINE_MS=5000; pid="$(launch_app)"; echo "pid=$pid" >"$CASE/pid"')"
 expect_equal "the pid is returned after the wait" "pid=4242" "$(case_file pid)"
 expect_equal "the database appeared during the wait" no "$([ -f "$CASE/db-after" ] && echo yes || echo no)"
+# The limit itself, on a clock that only the waits move: 100 ms each.
+fake_clock='echo 0 >"$CASE/clock"; now_ms() { cat "$CASE/clock"; }; app_pid() { echo 4242; }; DB_DEADLINE_MS=10000
+sleep() { echo "$(($(cat "$CASE/clock") + 100))" >"$CASE/clock"; [ "$(cat "$CASE/clock")" != "${DB_AT:-}" ] || { mkdir -p "$CASE/home/$DATA_RELATIVE"; : >"$CASE/home/$DB_RELATIVE"; }; }'
+new_case db-at-limit
+expect_equal "a database 100 ms before the limit is accepted" 0 "$(DB_AT=9900 case_status "$fake_clock"'; wait_for_database "$CASE/home" 4242')"
+new_case db-past-limit
+expect_equal "no database is a timeout" 1 "$(case_status "$fake_clock"'; wait_for_database "$CASE/home" 4242')"
+expect_equal "the timeout comes at 10 s, not earlier and not later" 10000 "$(case_file clock)"
 
 # AC-06: no database under the temporary home.
 new_case no-db
