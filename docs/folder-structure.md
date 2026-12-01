@@ -88,7 +88,9 @@ fixtures/
   protocol/                journal replay files
   ipc/                     IPC contract payloads read by Rust and UI tests
   audio/                   one text sample of the system audio tool's output (generic device names), read by audio-io tests
+  speech/                  expected results of the speech runs, text only, generated from the reading list
 scripts/check.sh           the gate (quick, full), the e2e run (e2e), the signed-app check (app) and the dependency audit (supply)
+scripts/fixtures.mjs       checks the fixture folder, prints the expected results and makes synthetic audio outside git; `fixtures.test.mjs` tests it
 scripts/app-check.sh       the steps of the signed-app check; `app-check.test.sh` tests its pure parts; `app-check/` holds the Swift helpers (window list, input source, app driver)
 .claude/                   project hooks and their tests, review agents, skills, review-scope rule
 .gitlab-ci.yml, .gitlab/   GitLab pipeline, merge request and issue templates, code owners

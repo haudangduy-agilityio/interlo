@@ -25,6 +25,14 @@ dist/
 *.wav
 *.mp3
 *.m4a
+*.aiff
+*.aif
+*.caf
+*.flac
+*.ogg
+*.opus
+*.pcm
+*.raw
 
 # Tauri generated files
 apps/desktop/src-tauri/gen/

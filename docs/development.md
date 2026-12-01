@@ -11,7 +11,7 @@
 ## Commands
 
 ```bash
-scripts/check.sh quick                      # format, lint, unit and integration tests, GitLab template check
+scripts/check.sh quick                      # fixture check, format, lint, unit and integration tests, GitLab template check
 scripts/check.sh full                       # quick + UI build + shell build + hook tests (the gate)
 scripts/check.sh supply                     # dependency audit (needs: cargo install cargo-deny --locked); CI runs it in the check job and weekly (supply.yml)
 scripts/check.sh e2e                        # end-to-end journeys (out of the gate for now)
