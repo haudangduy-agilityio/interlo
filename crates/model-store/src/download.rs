@@ -75,9 +75,10 @@ where
         });
     }
     // A meeting session blocks the whole download, also when every file is
-    // already on disk and no request would reach the guard.
+    // already on disk and no request would reach the guard. A cancel wins.
     if policy_source().is_session_active() {
-        return Err(DownloadFailure::MeetingRunning.into());
+        let cause = DownloadFailure::MeetingRunning;
+        return Err(stopped_or(cancel, &policy_source, cause));
     }
 
     ensure_safe_tree(dest, pack)?;
@@ -1490,6 +1491,33 @@ mod tests {
             run(&PACK, &fetch, temp.path(), || p.clone()),
             "a meeting is running",
         );
+        assert!(fetch.calls().is_empty());
+        assert_eq!(
+            std::fs::read(temp.path().join(".receipt.json")).unwrap(),
+            b"old"
+        );
+    }
+
+    #[test]
+    fn a_cancel_wins_over_a_session_at_the_start() {
+        let temp = TempDir::new();
+        std::fs::write(temp.path().join(".receipt.json"), b"old").unwrap();
+        let fetch = FakeFetch::new([]);
+        let mut p = policy();
+        p.set_session_status(meeting_core::protocol::SessionStatus::Running);
+        let cancel = crate::CancelToken::default();
+        cancel.cancel();
+        let (guard, _) = client(fetch.clone());
+        let result = download_pack(
+            &ENTRY,
+            &PACK,
+            Some(crate::confirmation_for_tests("fixture")),
+            || p.clone(),
+            &guard,
+            temp.path(),
+            &cancel,
+        );
+        assert_cause(result, "the download was cancelled");
         assert!(fetch.calls().is_empty());
         assert_eq!(
             std::fs::read(temp.path().join(".receipt.json")).unwrap(),
