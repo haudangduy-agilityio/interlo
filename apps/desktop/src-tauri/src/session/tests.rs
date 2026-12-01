@@ -892,6 +892,28 @@ fn latency_event_carries_target_percentiles() {
             }),
         }
     );
+    // A second line with a shorter English delay makes the two percentiles differ.
+    rig.fake.translator.hold.hold();
+    caption_one(&rig, 0, 2);
+    rig.fake.translator.hold.wait_for_arrival(2);
+    clock.set(1000);
+    rig.fake.translator.hold.release();
+    // One latency event per source line and one per translated line.
+    until("second target latency", || latency_events(&rig).len() == 4);
+    let second_delay = rig.events.captions()[3].target_delay_ms.unwrap();
+    assert_eq!(second_delay, 300);
+    let latest = latency_events(&rig).last().unwrap().clone();
+    assert_eq!(
+        latest,
+        LatencyEvent {
+            p50_ms: 0,
+            p95_ms: 0,
+            target: Some(LatencyTarget {
+                p50_ms: second_delay,
+                p95_ms: target_delay,
+            }),
+        }
+    );
 }
 
 #[test]
