@@ -213,8 +213,8 @@ type Note = { id: string; text: string; tag: string | null; createdAtMs: number 
 
 | Event | Payload |
 |---|---|
-| `meeting://caption` | `{ lineId, direction: "out" \| "in", isFinal, source, target, delayMs }` |
-| `meeting://latency` | `{ p50Ms, p95Ms }` |
+| `meeting://caption` | `{ lineId, direction: "out" \| "in", isFinal, source, target, targetStatus, targetDelayMs, delayMs }` |
+| `meeting://latency` | `{ p50Ms, p95Ms, target: null \| { p50Ms, p95Ms } }` |
 | `meeting://status` | `{ state: "idle" \| "starting" \| "running" \| "stopping" }` |
 | `meeting://banner` | `{ kind: "info" \| "warning" \| "error", message }` |
 | `models://progress` | `{ id, receivedBytes, totalBytes, state: "downloading" \| "verifying" \| "ok" \| "error" }` |
@@ -228,22 +228,32 @@ Event rules:
   sent, and when a running session ends by itself. A refused command sends nothing.
   `stopping` is not sent yet.
 - No caption, latency or banner event of a session follows its stop.
-- `meeting://caption` is coalesced per 50 ms window: the shell sends at most one event
-  per `lineId` in a window, the latest one, in the order the lines first appeared. A
-  line that is final is never replaced by a later event with the same `lineId`.
-  The UI must still accept several updates for one `lineId` across windows, and
-  must not rely on the exact window size. The speech chain sends one final caption
-  per recognized piece of speech: `direction` `out`, the Vietnamese text in `source`,
-  an empty `target` (no translation yet), a `lineId` not used before in this app run
-  and `delayMs`, a whole number, 0 or more: the milliseconds from the end-of-speech
-  report (about 256 ms after speech ends), or the forced cut at 15 s, until its text
-  is ready.
-- `meeting://latency` follows each caption with the nearest-rank p50 and p95 of the
-  delays of this session.
+- `meeting://caption` is not batched now: each event is sent at once (`CaptionCoalescer`
+  has no caller). The UI must still accept several events for one `lineId` and must not
+  rely on their timing. The speech chain sends one caption per recognized piece of
+  speech: `isFinal` true, `direction` `out`, the Vietnamese text in `source`, an empty
+  `target`, `targetStatus` `pending`, `targetDelayMs` null, a `lineId` not used before
+  in this app run and `delayMs`, a whole number, 0 or more: the milliseconds from the
+  end-of-speech report (about 256 ms after speech ends), or the forced cut at 15 s, until
+  its text is ready.
+- A second `meeting://caption` for the line follows when its translation ends, in the
+  order of the sentences, with the same `lineId`, `direction`, `source` and `delayMs`.
+  `targetStatus` is `done` (English text in `target`; `targetDelayMs` counts from the
+  same moment as `delayMs` until the English text is ready), `failed` (both translation
+  attempts failed, or translation stopped) or `none` (the translator returned no text).
+  For `failed` and `none`, `target` is empty and `targetDelayMs` is null.
+  `targetStatus` has no other value. A session that ends first sends no second event,
+  so the UI ends the wait itself.
+- `meeting://latency` follows each source caption and each `done` caption. `p50Ms` and
+  `p95Ms` are the nearest-rank percentiles of the source delays of this session.
+  `target` holds the same two values for the translation delays, or null before the
+  first `done` line.
 - `meeting://banner` from a session: `warning` `One sentence could not be
   recognized.` (the session goes on); `error` `Microphone disconnected. Your outgoing
   direction is stopped. Reconnect it, then press Start.` or `Speech processing
-  stopped. Press Start to try again.` (the session has ended).
+  stopped. Press Start to try again.` (the session has ended). `warning` `Translation
+  stopped. Captions keep running in Vietnamese.` is sent once when the translator stops
+  working (the session goes on).
 - `models://progress` reports one model download: `id` is a `ModelInfo.id`, the byte
   counts are integers, `state` is one of the four names above. Downloads are not
   wired yet, so the shell sends no such event; the UI must still handle it and

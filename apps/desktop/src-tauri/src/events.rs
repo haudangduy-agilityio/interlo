@@ -23,6 +23,8 @@ pub struct CaptionEvent {
     pub is_final: bool,
     pub source: String,
     pub target: String,
+    pub target_status: TargetStatus,
+    pub target_delay_ms: Option<u32>,
     /// Milliseconds from the end-of-speech report (about 256 ms after speech
     /// ends), or the forced cut at 15 s, until the text is ready.
     pub delay_ms: u32,
@@ -31,6 +33,23 @@ pub struct CaptionEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LatencyEvent {
+    pub p50_ms: u32,
+    pub p95_ms: u32,
+    pub target: Option<LatencyTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetStatus {
+    Pending,
+    Done,
+    Failed,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatencyTarget {
     pub p50_ms: u32,
     pub p95_ms: u32,
 }
@@ -205,6 +224,8 @@ mod tests {
             is_final,
             source: text.to_string(),
             target: String::new(),
+            target_status: TargetStatus::None,
+            target_delay_ms: None,
             delay_ms: 0,
         }
     }

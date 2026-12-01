@@ -84,20 +84,22 @@ const line = (n: number, source: string) => ({
   isFinal: true,
   source,
   target: "",
+  targetStatus: "pending" as const,
+  targetDelayMs: null,
   delayMs: 450,
 });
 
 describe("Live screen around a session", () => {
-  it("caption_row_shows_delay_and_dash", async () => {
+  it("caption_row_shows_translating_and_source_delay", async () => {
     const app = renderApp(ready());
     app.emit("meeting://status", { state: "running" });
     app.emit("meeting://caption", line(1, "Xin chào mọi người."));
 
     await screen.findByText("Xin chào mọi người.");
     const [row] = captionRows();
-    expect(row.textContent).toContain("450 ms");
-    expect(row.querySelector(".caption__tgt")?.textContent).toBe("—");
-    expect(row.textContent).not.toContain("translating");
+    expect(row.textContent).toContain("VI 450 ms");
+    expect(row.querySelector(".caption__tgt")?.textContent).toBe("translating");
+    expect(row.textContent).toContain("translating");
   });
 
   it.each(["success", "error"])("stopped_start_leaves_the_screen_idle (late %s)", async (late) => {

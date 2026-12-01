@@ -4,8 +4,8 @@ use std::path::Path;
 
 use audio_io::mic::SystemBackend;
 use audio_io::{MicCapture, MicConfig};
-use engine_host::traits::{Recognizer, Vad};
-use engine_host::{EngineError, OnnxRecognizer, OnnxVad};
+use engine_host::traits::{Recognizer, Translator, Vad};
+use engine_host::{EngineError, OnnxRecognizer, OnnxTranslator, OnnxVad};
 
 use crate::commands::setup::{SetupAnswer, SetupCheck};
 use crate::session::capture::{self, Microphone, OpenFailed};
@@ -14,6 +14,7 @@ use crate::session::capture::{self, Microphone, OpenFailed};
 pub struct LoadedEngines {
     pub vad: Box<dyn Vad>,
     pub recognizer: Box<dyn Recognizer>,
+    pub translator: Box<dyn Translator>,
 }
 
 /// The parts of the computer that a session uses.
@@ -45,6 +46,7 @@ impl Machine for ThisMac {
         Ok(LoadedEngines {
             vad: Box::new(OnnxVad::open(&speech.join("vad/vad.onnx"))?),
             recognizer: Box::new(OnnxRecognizer::open(&speech)?),
+            translator: Box::new(OnnxTranslator::open(&folder.join("translation"))?),
         })
     }
 

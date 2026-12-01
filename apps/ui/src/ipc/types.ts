@@ -167,6 +167,8 @@ export interface CaptionEvent {
   isFinal: boolean;
   source: string;
   target: string;
+  targetStatus: "pending" | "done" | "failed" | "none";
+  targetDelayMs: number | null;
   /**
    * Milliseconds from the end-of-speech report (about 256 ms after speech ends), or the
    * forced cut at 15 s, until this text is ready. A whole number, 0 or more.
@@ -177,6 +179,7 @@ export interface CaptionEvent {
 export interface LatencyEvent {
   p50Ms: number;
   p95Ms: number;
+  target: { p50Ms: number; p95Ms: number } | null;
 }
 
 export const MEETING_RUN_STATES = ["idle", "starting", "running", "stopping"] as const;

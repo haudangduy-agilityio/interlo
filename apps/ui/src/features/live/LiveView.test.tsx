@@ -31,6 +31,26 @@ const running: SessionState = {
 };
 
 describe("LiveView: start meeting refused by setup", () => {
+  it("live_screen_shows_two_latency_lines", () => {
+    const empty = renderToStaticMarkup(<LiveView {...props(running)} />);
+    expect(empty).toContain("Waiting for speech.");
+    expect(empty).toContain("Waiting for latency data.");
+    const sourceOnly = sessionReducer(running, {
+      type: "latency",
+      event: { p50Ms: 450, p95Ms: 900, target: null },
+    });
+    const waiting = renderToStaticMarkup(<LiveView {...props(sourceOnly)} />);
+    expect(waiting).toContain("Vietnamese latency: median 450 ms, 95th percentile 900 ms.");
+    expect(waiting).toContain("English latency: waiting for data.");
+    const translated = sessionReducer(sourceOnly, {
+      type: "latency",
+      event: { p50Ms: 450, p95Ms: 900, target: { p50Ms: 1200, p95Ms: 2400 } },
+    });
+    const both = renderToStaticMarkup(<LiveView {...props(translated)} />);
+    expect(both).toContain("Vietnamese latency: median 450 ms, 95th percentile 900 ms.");
+    expect(both).toContain("English latency: median 1200 ms, 95th percentile 2400 ms.");
+  });
+
   it("shows the command's message with only Models, and a button to open Setup", async () => {
     const client = createClient(createMockTransport({ autoEmit: false }));
     const outcome = await requestStart(client, startArgs());
@@ -99,11 +119,16 @@ describe("LiveView states", () => {
         isFinal: true,
         source: "We can ship this on Friday.",
         target: "Chúng ta có thể phát hành vào thứ Sáu.",
+        targetStatus: "done",
+        targetDelayMs: 1200,
         delayMs: 450,
       },
       nowMs: 9200,
     });
-    session = sessionReducer(session, { type: "latency", event: { p50Ms: 420, p95Ms: 780 } });
+    session = sessionReducer(session, {
+      type: "latency",
+      event: { p50Ms: 420, p95Ms: 780, target: { p50Ms: 900, p95Ms: 1800 } },
+    });
     const html = renderToStaticMarkup(<LiveView {...props(session)} />);
     expect(html).toContain("We can ship this on Friday.");
     expect(html).toContain("00:09");

@@ -17,8 +17,8 @@ use interlo_desktop::commands::start_checks::{
     failed_checks, AudioFacts, OutputDevice, StartCheck,
 };
 use interlo_desktop::events::{
-    BannerEvent, CaptionEvent, LatencyEvent, ModelProgressState, ModelsProgressEvent, StatusEvent,
-    MODELS_PROGRESS,
+    BannerEvent, CaptionEvent, LatencyEvent, LatencyTarget, ModelProgressState,
+    ModelsProgressEvent, StatusEvent, TargetStatus, MODELS_PROGRESS,
 };
 use interlo_desktop::ipc::{
     AddNoteArgs, AppSettings, CancelModelDownloadArgs, DownloadModelArgs, ErrorCode, IpcError,
@@ -171,6 +171,8 @@ fn start_meeting_result_round_trips() {
 fn caption_event_round_trips() {
     let event: CaptionEvent = round_trip("events/caption.json");
     assert!(event.is_final);
+    assert_eq!(event.target_status, TargetStatus::Done);
+    assert_eq!(event.target_delay_ms, Some(1200));
 }
 
 #[test]
@@ -184,6 +186,13 @@ fn a_caption_without_its_delay_does_not_fit_the_event() {
 fn latency_event_round_trips() {
     let event: LatencyEvent = round_trip("events/latency.json");
     assert_eq!((event.p50_ms, event.p95_ms), (820, 1450));
+    assert_eq!(
+        event.target,
+        Some(LatencyTarget {
+            p50_ms: 900,
+            p95_ms: 1800
+        })
+    );
 }
 
 #[test]

@@ -14,7 +14,7 @@ use audio_io::{
     Transport,
 };
 use engine_host::live_chain::{Clock, FrameSource, MonotonicClock};
-use engine_host::traits::{Engine, Recognition, Recognizer, Vad};
+use engine_host::traits::{Engine, Recognition, Recognizer, Translator, Vad};
 use engine_host::{EngineError, FRAME_SAMPLES};
 use meeting_core::policy::Provider;
 use meeting_core::protocol::Language;
@@ -249,6 +249,26 @@ impl Gate {
         drop(state);
         assert!(!waited.timed_out(), "a gate was never released");
     }
+
+    fn pass_bounded(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.1 += 1;
+        let (state, waited) = self
+            .changed
+            .wait_timeout_while(state, WAIT, |state| state.0)
+            .unwrap();
+        let timed_out = waited.timed_out() && state.0;
+        drop(state);
+        timed_out
+    }
+}
+
+pub struct ReleaseOnDrop<'a>(pub &'a Gate);
+
+impl Drop for ReleaseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 /// How the next load goes wrong. A load without one works.
@@ -257,6 +277,7 @@ pub enum Load {
     Fail,
     Panic,
     Remote,
+    RemoteTranslator,
 }
 
 /// What the voice detector or the recognizer does at its next call.
@@ -279,6 +300,22 @@ pub struct EngineControls {
     pub recognizer: Mutex<Mode>,
     pub recognizer_gate: Gate,
     pub recognizer_calls: AtomicUsize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranslationScript {
+    Reply(String),
+    Error,
+    Panic,
+}
+
+#[derive(Default)]
+pub struct TranslatorControls {
+    pub script: Mutex<VecDeque<TranslationScript>>,
+    pub hold: Gate,
+    pub calls: Mutex<Vec<(String, Language, Language)>>,
+    pub returned: AtomicBool,
+    pub hold_timed_out: AtomicBool,
 }
 
 struct FakeVad {
@@ -313,6 +350,51 @@ impl Vad for FakeVad {
 struct FakeRecognizer {
     provider: Provider,
     controls: Arc<EngineControls>,
+}
+
+struct FakeTranslator {
+    provider: Provider,
+    controls: Arc<TranslatorControls>,
+}
+
+impl Engine for FakeTranslator {
+    fn provider(&self) -> &Provider {
+        &self.provider
+    }
+}
+
+impl Translator for FakeTranslator {
+    fn translate(
+        &mut self,
+        text: &str,
+        from: Language,
+        to: Language,
+    ) -> Result<String, EngineError> {
+        struct Returned(Arc<TranslatorControls>);
+        impl Drop for Returned {
+            fn drop(&mut self) {
+                self.0.returned.store(true, Ordering::SeqCst);
+            }
+        }
+        let _returned = Returned(Arc::clone(&self.controls));
+        self.controls
+            .calls
+            .lock()
+            .unwrap()
+            .push((text.to_string(), from, to));
+        let timed_out = self.controls.hold.pass_bounded();
+        if timed_out {
+            self.controls.hold_timed_out.store(true, Ordering::SeqCst);
+            return Err(EngineError::Backend("translator hold timed out".into()));
+        }
+        let script = self.controls.script.lock().unwrap().pop_front();
+        match script {
+            Some(TranslationScript::Reply(text)) => Ok(text),
+            Some(TranslationScript::Error) => Err(EngineError::Backend("scripted".into())),
+            Some(TranslationScript::Panic) => panic!("scripted translator panic"),
+            None => Ok(format!("en {text}")),
+        }
+    }
 }
 
 impl Engine for FakeRecognizer {
@@ -423,6 +505,7 @@ pub struct Fake {
     /// The folder of each load.
     pub loads: Mutex<Vec<PathBuf>>,
     pub engines: Arc<EngineControls>,
+    pub translator: Arc<TranslatorControls>,
     pub open_fails: AtomicBool,
     /// The next setup check panics.
     pub setup_panics: AtomicBool,
@@ -452,6 +535,7 @@ impl Fake {
             load_gate: Gate::default(),
             loads: Mutex::default(),
             engines: Arc::default(),
+            translator: Arc::default(),
             open_fails: AtomicBool::new(false),
             setup_panics: AtomicBool::new(false),
             open_panics: AtomicBool::new(false),
@@ -528,6 +612,14 @@ impl Machine for FakeMac {
                     provider: provider("fake-recognizer"),
                     controls: Arc::clone(&fake.engines),
                 }),
+                translator: Box::new(FakeTranslator {
+                    provider: if plan == Some(Load::RemoteTranslator) {
+                        Provider::remote("fake-translator")
+                    } else {
+                        provider("fake-translator")
+                    },
+                    controls: Arc::clone(&fake.translator),
+                }),
             }),
         }
     }
@@ -582,6 +674,10 @@ impl Events {
 
     pub fn all(&self) -> Vec<Sent> {
         self.sent.lock().unwrap().clone()
+    }
+
+    pub fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.sent)
     }
 
     pub fn statuses(&self) -> Vec<RunState> {

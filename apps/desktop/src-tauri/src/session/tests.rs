@@ -15,13 +15,17 @@ use meeting_core::egress::{GuardedClient, Purpose, Request};
 use model_store::DownloadRegistry;
 
 use crate::commands::models::request_download_with;
-use crate::events::{BannerKind, RunState};
+use crate::events::{
+    BannerEvent, BannerKind, CaptionEvent, LatencyEvent, LatencyTarget, RunState, TargetStatus,
+};
 use crate::ipc::SetupState::{Error, Missing, Ok as Ready};
 use crate::ipc::{Direction, ErrorCode, IpcError, IpcResult, MeetingHandle, SetMuteArgs};
 use crate::native_confirm;
 use crate::session::testing::{
-    model_states, start_args, until, working_devices, Load, ManualClock, Mode, Rig, Sent,
+    model_states, start_args, until, working_devices, Load, ManualClock, Mode, ReleaseOnDrop, Rig,
+    Sent, TranslationScript,
 };
+use meeting_core::protocol::Language;
 
 const MODELS_FAILED: &str = "The speech models could not be loaded.";
 const FILE_FAILED: &str = "A model file failed its check.";
@@ -31,6 +35,25 @@ const LOST: &str = "Microphone disconnected. Your outgoing direction is stopped.
                     Reconnect it, then press Start.";
 
 use RunState::{Idle, Running, Starting};
+
+fn latency_events(rig: &Rig) -> Vec<LatencyEvent> {
+    rig.events
+        .all()
+        .into_iter()
+        .filter_map(|event| match event {
+            Sent::Latency(latency) => Some(latency),
+            _ => None,
+        })
+        .collect()
+}
+
+fn captions_for_source(rig: &Rig, source: &str) -> Vec<CaptionEvent> {
+    rig.events
+        .captions()
+        .into_iter()
+        .filter(|caption| caption.source == source)
+        .collect()
+}
 
 fn refusal(result: IpcResult<MeetingHandle>) -> (ErrorCode, String) {
     let IpcError { code, message, .. } = result.expect_err("the start is not refused");
@@ -47,10 +70,19 @@ fn named(device: &str) -> MicConfig {
     }
 }
 
+/// The first event of each line. A later event of a line carries its translation.
+fn spoken(rig: &Rig) -> Vec<CaptionEvent> {
+    rig.events
+        .captions()
+        .into_iter()
+        .filter(|caption| caption.target_status == TargetStatus::Pending)
+        .collect()
+}
+
 /// Speak one sentence into the n-th microphone and wait for the n-th caption.
 fn caption_one(rig: &Rig, microphone: usize, captions: usize) {
     rig.fake.feed(microphone).utterance();
-    until("the caption", || rig.events.captions().len() >= captions);
+    until("the caption", || spoken(rig).len() >= captions);
 }
 
 fn wait_for_banner(rig: &Rig) {
@@ -405,13 +437,8 @@ fn new_start_after_a_stop_reuses_pending_work() {
     rig.start().unwrap();
     rig.fake.feed(1).utterance();
     gate.release();
-    until("the new caption", || !rig.events.captions().is_empty());
-    let texts: Vec<String> = rig
-        .events
-        .captions()
-        .into_iter()
-        .map(|c| c.source)
-        .collect();
+    until("the new caption", || !spoken(&rig).is_empty());
+    let texts: Vec<String> = spoken(&rig).into_iter().map(|c| c.source).collect();
     assert_eq!(texts, ["text 2"]);
 }
 
@@ -634,6 +661,8 @@ fn a_caption_goes_out_as_one_final_outgoing_line() {
     let clock = Arc::new(ManualClock::default());
     let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
     let gate = &rig.fake.engines.recognizer_gate;
+    rig.fake.translator.hold.hold();
+    let _release = ReleaseOnDrop(&rig.fake.translator.hold);
     rig.start().unwrap();
     // The recognizer is held while the clock moves, so each delay is exact.
     for (n, answered_ms) in [(1, 300), (2, 400)] {
@@ -784,4 +813,274 @@ fn mute_needs_a_running_session() {
     assert_eq!(mute().message, "Muting is not available yet.");
     rig.stop().unwrap();
     assert_eq!(mute().code, ErrorCode::NoMeeting);
+}
+
+#[test]
+fn caption_goes_pending_then_done_on_one_line() {
+    let clock = Arc::new(ManualClock::default());
+    let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+    rig.fake.translator.hold.hold();
+    let _release = ReleaseOnDrop(&rig.fake.translator.hold);
+    rig.start().unwrap();
+    caption_one(&rig, 0, 1);
+    rig.fake.translator.hold.wait_for_arrival(1);
+    let first = rig.events.captions()[0].clone();
+    assert_eq!(
+        rig.events.captions(),
+        [CaptionEvent {
+            line_id: first.line_id.clone(),
+            direction: Direction::Out,
+            is_final: true,
+            source: "text 1".to_string(),
+            target: String::new(),
+            target_status: TargetStatus::Pending,
+            target_delay_ms: None,
+            delay_ms: 0,
+        }]
+    );
+    assert_eq!(
+        *rig.fake.translator.calls.lock().unwrap(),
+        [("text 1".to_string(), Language::Vi, Language::En)]
+    );
+    clock.set(700);
+    rig.fake.translator.hold.release();
+    until("translation returned", || {
+        rig.fake.translator.returned.load(Ordering::SeqCst)
+    });
+    until("translation update", || rig.events.captions().len() == 2);
+    let events = rig.events.captions();
+    let mut expected = first.clone();
+    expected.target = "en text 1".to_string();
+    expected.target_status = TargetStatus::Done;
+    expected.target_delay_ms = Some(700);
+    assert_eq!(events, [first.clone(), expected]);
+    assert_eq!(rig.fake.translator.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn latency_event_carries_target_percentiles() {
+    let clock = Arc::new(ManualClock::default());
+    let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+    rig.fake.translator.hold.hold();
+    let _release = ReleaseOnDrop(&rig.fake.translator.hold);
+    rig.start().unwrap();
+    caption_one(&rig, 0, 1);
+    rig.fake.translator.hold.wait_for_arrival(1);
+    assert_eq!(latency_events(&rig).last().unwrap().target, None);
+    clock.set(700);
+    rig.fake.translator.hold.release();
+    until("translation returned", || {
+        rig.fake.translator.returned.load(Ordering::SeqCst)
+    });
+    until("target latency", || {
+        latency_events(&rig)
+            .iter()
+            .any(|latency| latency.target.is_some())
+    });
+    let captions = rig.events.captions();
+    let target_delay = captions[1].target_delay_ms.unwrap();
+    assert_eq!(target_delay, 700);
+    let latest = latency_events(&rig).last().unwrap().clone();
+    assert_eq!(
+        latest,
+        LatencyEvent {
+            p50_ms: 0,
+            p95_ms: 0,
+            target: Some(LatencyTarget {
+                p50_ms: target_delay,
+                p95_ms: target_delay,
+            }),
+        }
+    );
+}
+
+#[test]
+fn failed_line_keeps_source_without_banner() {
+    let clock = Arc::new(ManualClock::default());
+    let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+    rig.fake
+        .translator
+        .script
+        .lock()
+        .unwrap()
+        .extend([TranslationScript::Error, TranslationScript::Error]);
+    rig.start().unwrap();
+    caption_one(&rig, 0, 1);
+    until("translation result", || rig.events.captions().len() == 2);
+    let first_line = captions_for_source(&rig, "text 1");
+    let mut failed = first_line[0].clone();
+    failed.target_status = TargetStatus::Failed;
+    assert_eq!(first_line, [first_line[0].clone(), failed]);
+    assert_eq!(rig.fake.translator.calls.lock().unwrap().len(), 2);
+    assert!(rig.events.banners().is_empty());
+    assert!(latency_events(&rig)
+        .iter()
+        .all(|latency| latency.target.is_none()));
+    rig.fake.feed(0).utterance();
+    until("second source", || rig.events.captions().len() >= 3);
+    until("second line target latency", || {
+        latency_events(&rig)
+            .iter()
+            .any(|latency| latency.target.is_some())
+    });
+    let second_line = captions_for_source(&rig, "text 2");
+    assert_eq!(
+        second_line,
+        [
+            second_line[0].clone(),
+            CaptionEvent {
+                target: "en text 2".to_string(),
+                target_status: TargetStatus::Done,
+                target_delay_ms: Some(0),
+                ..second_line[0].clone()
+            },
+        ]
+    );
+}
+
+#[test]
+fn empty_translation_reads_not_translated() {
+    let rig = Rig::new();
+    rig.fake
+        .translator
+        .script
+        .lock()
+        .unwrap()
+        .push_back(TranslationScript::Reply("   ".to_string()));
+    rig.start().unwrap();
+    caption_one(&rig, 0, 1);
+    until("translation result", || rig.events.captions().len() == 2);
+    let first = rig.events.captions()[0].clone();
+    assert_eq!(
+        rig.events.captions()[1],
+        CaptionEvent {
+            target: String::new(),
+            target_status: TargetStatus::None,
+            target_delay_ms: None,
+            ..first
+        }
+    );
+    assert_eq!(rig.fake.translator.calls.lock().unwrap().len(), 1);
+    assert!(rig.events.banners().is_empty());
+    assert!(latency_events(&rig)
+        .iter()
+        .all(|latency| latency.target.is_none()));
+}
+
+#[test]
+fn stopped_translator_warns_once_and_next_start_reloads() {
+    let clock = Arc::new(ManualClock::default());
+    let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+    rig.fake
+        .translator
+        .script
+        .lock()
+        .unwrap()
+        .push_back(TranslationScript::Panic);
+    rig.start().unwrap();
+    caption_one(&rig, 0, 1);
+    rig.fake.feed(0).utterance();
+    until("both translation outcomes", || {
+        rig.events.captions().len() == 4
+    });
+    for source in ["text 1", "text 2"] {
+        let line = captions_for_source(&rig, source);
+        assert_eq!(line.len(), 2);
+        assert_eq!(
+            line,
+            [
+                line[0].clone(),
+                CaptionEvent {
+                    target: String::new(),
+                    target_status: TargetStatus::Failed,
+                    target_delay_ms: None,
+                    ..line[0].clone()
+                },
+            ]
+        );
+    }
+    let warning = BannerEvent {
+        kind: BannerKind::Warning,
+        message: "Translation stopped. Captions keep running in Vietnamese.".to_string(),
+    };
+    assert_eq!(rig.events.banners(), std::slice::from_ref(&warning));
+    assert_eq!(rig.events.statuses(), [Starting, Running]);
+    rig.stop().unwrap();
+    rig.start().unwrap();
+    assert_eq!(rig.fake.loads.lock().unwrap().len(), 2);
+    rig.fake.feed(1).utterance();
+    until("new-session caption", || rig.events.captions().len() >= 5);
+    until("new-session translation", || {
+        rig.events.captions().len() == 6
+    });
+    let source = rig.events.captions()[4].clone();
+    assert_eq!(
+        rig.events.captions()[5],
+        CaptionEvent {
+            target: "en text 3".to_string(),
+            target_status: TargetStatus::Done,
+            target_delay_ms: Some(0),
+            ..source
+        }
+    );
+    assert_eq!(rig.events.banners(), [warning]);
+}
+
+#[test]
+fn bad_translation_pack_refuses_start() {
+    let rig = Rig::new();
+    assert_eq!(
+        model_states(&rig.session.check_setup()),
+        [Ready, Ready, Ready, Ready]
+    );
+    fs::write(rig.folder.at("translation/t.bin"), b"abd").unwrap();
+    assert_eq!(refusal(rig.start()), failed(FILE_FAILED));
+    assert_eq!(
+        rig.hashed("translation/t.bin"),
+        2,
+        "launch check and pre-load check"
+    );
+    assert!(rig.fake.loads.lock().unwrap().is_empty());
+    assert!(rig.fake.opened.lock().unwrap().is_empty());
+    assert!(!rig.events.statuses().contains(&Running));
+}
+
+#[test]
+fn translator_load_failure_refuses_start() {
+    let rig = Rig::new();
+    rig.fake
+        .next_loads
+        .lock()
+        .unwrap()
+        .push_back(Load::RemoteTranslator);
+    assert_eq!(refusal(rig.start()), failed(MODELS_FAILED));
+    assert!(rig.fake.opened.lock().unwrap().is_empty());
+    assert!(!rig.events.statuses().contains(&Running));
+    rig.start().unwrap();
+    assert_eq!(rig.fake.loads.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn no_caption_follows_stop_with_a_held_translator() {
+    let rig = Rig::new();
+    let sink_count_before_start = rig.events.strong_count();
+    rig.fake.translator.hold.hold();
+    let _release = ReleaseOnDrop(&rig.fake.translator.hold);
+    rig.start().unwrap();
+    caption_one(&rig, 0, 1);
+    rig.fake.translator.hold.wait_for_arrival(1);
+    let result = rig.stop();
+    let not_timed_out = !rig.fake.translator.hold_timed_out.load(Ordering::SeqCst);
+    rig.fake.translator.hold.release();
+    assert_eq!(result.unwrap().meeting_id, "m1");
+    assert!(not_timed_out);
+    let after_stop = rig.events.all();
+    assert_eq!(after_stop.last(), Some(&Sent::Status(Idle)));
+    until("translator call returned", || {
+        rig.fake.translator.returned.load(Ordering::SeqCst)
+    });
+    until("translation worker dropped its event sink", || {
+        rig.events.strong_count() == sink_count_before_start
+    });
+    assert_eq!(rig.events.all(), after_stop);
 }
