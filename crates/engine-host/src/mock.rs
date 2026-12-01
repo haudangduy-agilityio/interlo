@@ -126,7 +126,13 @@ impl Translator for Mock<String> {
     }
 }
 
+const MOCK_SAMPLE_RATE_HZ: u32 = 48_000;
+
 impl Synthesizer for Mock<Vec<f32>> {
+    fn sample_rate(&self) -> u32 {
+        MOCK_SAMPLE_RATE_HZ
+    }
+
     fn synthesize(&mut self, _: &str, _: Language) -> Result<Vec<f32>, EngineError> {
         self.record(EngineRole::Synthesizer);
         Ok(self.value.clone())
@@ -144,5 +150,23 @@ impl Summarizer for Mock<String> {
     fn summarize(&mut self, _: &str, _: Language) -> Result<String, EngineError> {
         self.record(EngineRole::Summarizer);
         Ok(self.value.clone())
+    }
+}
+
+#[cfg(test)]
+mod synthesizer_tests {
+    use super::{Mock, MOCK_SAMPLE_RATE_HZ};
+    use crate::traits::Synthesizer;
+    use meeting_core::protocol::Language;
+
+    #[test]
+    fn mock_synthesizer_is_called_through_the_trait_with_its_rate() {
+        let mut mock = Mock::new(vec![0.25_f32]);
+        let synthesizer: &mut dyn Synthesizer = &mut mock;
+        assert_eq!(synthesizer.sample_rate(), MOCK_SAMPLE_RATE_HZ);
+        assert_eq!(
+            synthesizer.synthesize("hello", Language::En),
+            Ok(vec![0.25])
+        );
     }
 }

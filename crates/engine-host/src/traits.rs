@@ -47,8 +47,12 @@ pub trait Translator: Engine {
     ) -> Result<String, EngineError>;
 }
 
-/// Text to speech. Returns mono f32 samples at the engine's output rate.
+/// Text to speech.
 pub trait Synthesizer: Engine {
+    /// The rate of the mono samples returned by `synthesize`.
+    fn sample_rate(&self) -> u32;
+
+    /// Synthesize text into mono samples at `sample_rate()`.
     fn synthesize(&mut self, text: &str, language: Language) -> Result<Vec<f32>, EngineError>;
 }
 
