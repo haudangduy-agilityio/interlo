@@ -962,6 +962,28 @@ mod tests {
     }
 
     #[test]
+    fn shorter_and_longer_files_are_fetched_again() {
+        for existing in [b"ab".as_slice(), b"abcd".as_slice()] {
+            let temp = TempDir::new();
+            std::fs::write(temp.path().join("weights.bin"), existing).unwrap();
+            let fetch = FakeFetch::new([reply(200, None)]);
+
+            let result = run(&PACK, &fetch, temp.path(), policy);
+
+            assert!(
+                result.is_ok(),
+                "wrong-size file {existing:?} should be replaced: {result:?}"
+            );
+            assert_eq!(fetch.calls(), [FILES[0].url], "existing file {existing:?}");
+            assert_eq!(
+                std::fs::read(temp.path().join("weights.bin")).unwrap(),
+                b"abc",
+                "existing file {existing:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_old_receipt_goes_first() {
         let temp = TempDir::new();
         std::fs::write(temp.path().join(".receipt.json"), b"old receipt").unwrap();
@@ -1108,13 +1130,31 @@ mod tests {
             "",
         ] {
             let fetch = FakeFetch::new([reply(302, Some(location)), reply(200, None)]);
-            let result = run(&PACK, &fetch, temp.path(), policy);
+            let (guard, log) = client(fetch.clone());
+            let result = download_pack(
+                &ENTRY,
+                &PACK,
+                Some(crate::confirmation_for_tests("fixture")),
+                policy,
+                &guard,
+                temp.path(),
+                &crate::CancelToken::default(),
+            );
             let expected = if location.contains('@') || location.contains(":443") {
                 "the host is not allowed"
             } else {
                 "the server answered with an error"
             };
             assert_cause(result, expected);
+            if expected == "the host is not allowed" {
+                assert_eq!(log.0.borrow().len(), 1, "{location}: one refusal event");
+                assert_eq!(log.0.borrow()[0].code(), Some("NET-01"), "{location}");
+            } else {
+                assert!(
+                    log.0.borrow().is_empty(),
+                    "{location}: not an egress refusal"
+                );
+            }
         }
     }
 
@@ -1203,11 +1243,20 @@ mod tests {
                         .revoke_model_host("second.example.net");
                 }
             });
-        let result = run(&PACK, &fetch, temp.path(), || {
-            shared_policy.borrow().clone()
-        });
+        let (guard, log) = client(fetch.clone());
+        let result = download_pack(
+            &ENTRY,
+            &PACK,
+            Some(crate::confirmation_for_tests("fixture")),
+            || shared_policy.borrow().clone(),
+            &guard,
+            temp.path(),
+            &crate::CancelToken::default(),
+        );
         assert_cause(result, "the host is not allowed");
         assert_eq!(fetch.calls(), [FILES[0].url]);
+        assert_eq!(log.0.borrow().len(), 1);
+        assert_eq!(log.0.borrow()[0].code(), Some("NET-01"));
     }
 
     #[test]
@@ -1220,6 +1269,7 @@ mod tests {
         let result = run(&PACK, &bad, temp.path(), policy);
         assert_cause(result, "the file did not match its checksum");
         assert!(!temp.path().join("weights.bin").exists());
+        assert!(!temp.path().join("weights.bin.part").exists());
         assert!(!temp.path().join(".receipt.json").exists());
     }
 

@@ -171,6 +171,22 @@ where
     )
 }
 
+fn run_transfer_with_live_policy<T, L, F, B>(
+    job: TransferJob,
+    current_policy: F,
+    build_client: B,
+) -> Result<(), ModelError>
+where
+    T: HttpFetch,
+    L: meeting_core::egress::EgressLog,
+    F: Fn() -> PrivacyPolicy,
+    B: FnOnce(&PrivacyPolicy) -> GuardedClient<T, L>,
+{
+    let initial_policy = current_policy();
+    let client = build_client(&initial_policy);
+    run_transfer(job, current_policy, &client)
+}
+
 /// `MEETING_RUNNING` while a meeting runs or starts: nothing is downloaded then.
 fn refuse_during_meeting(meeting_running: &dyn Fn() -> bool) -> IpcResult<()> {
     if meeting_running() {
@@ -265,9 +281,11 @@ pub fn request_download(
         &|| meeting::meeting_running(app),
         |prompt| native_confirm::confirm_download(app, prompt),
         |job| {
-            let initial_policy = meeting::policy(app);
-            let client = real_client(&initial_policy, StderrEgressLog::stderr());
-            run_transfer(job, || meeting::policy(app), &client)
+            run_transfer_with_live_policy(
+                job,
+                || meeting::policy(app),
+                |initial_policy| real_client(initial_policy, StderrEgressLog::stderr()),
+            )
         },
     )
 }
@@ -354,6 +372,75 @@ mod tests {
         ) -> Result<FetchResponse<'_>, FetchError> {
             self.0.set(self.0.get() + 1);
             Err(FetchError::Connection)
+        }
+    }
+
+    struct RevokingFetch {
+        policy: std::rc::Rc<RefCell<PrivacyPolicy>>,
+        calls: Cell<u32>,
+    }
+
+    impl HttpFetch for RevokingFetch {
+        fn get(
+            &self,
+            _permit: &Permit,
+            _request: &FetchRequest,
+        ) -> Result<FetchResponse<'_>, FetchError> {
+            self.calls.set(self.calls.get() + 1);
+            self.policy
+                .borrow_mut()
+                .revoke_model_host("second.example.net");
+            Ok(FetchResponse {
+                status: 302,
+                location: Some("https://second.example.net/next".into()),
+                content_encoding: None,
+                body: Box::new(std::io::Cursor::new(Vec::<u8>::new())),
+            })
+        }
+    }
+
+    struct StartMeetingOnRead {
+        bytes: std::io::Cursor<Vec<u8>>,
+        on_first_read: std::rc::Rc<dyn Fn()>,
+        reads: std::rc::Rc<Cell<u32>>,
+        started: bool,
+    }
+
+    impl std::io::Read for StartMeetingOnRead {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if !self.started {
+                self.started = true;
+                (self.on_first_read)();
+            }
+            self.reads.set(self.reads.get() + 1);
+            self.bytes.read(buffer)
+        }
+    }
+
+    struct MeetingStartFetch {
+        calls: std::rc::Rc<Cell<u32>>,
+        reads: std::rc::Rc<Cell<u32>>,
+        on_first_read: std::rc::Rc<dyn Fn()>,
+    }
+
+    impl HttpFetch for MeetingStartFetch {
+        fn get(
+            &self,
+            _permit: &Permit,
+            _request: &FetchRequest,
+        ) -> Result<FetchResponse<'_>, FetchError> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(FetchResponse {
+                status: 200,
+                location: None,
+                content_encoding: None,
+                body: Box::new(StartMeetingOnRead {
+                    bytes: std::io::Cursor::new(b"partial".to_vec()),
+                    on_first_read: self.on_first_read.clone(),
+                    reads: self.reads.clone(),
+                    started: false,
+                }),
+            })
         }
     }
 
@@ -499,6 +586,87 @@ mod tests {
         assert_eq!(error.code, ErrorCode::ModelError);
         assert_eq!(error.message, "Download failed: the connection failed.");
         assert_eq!(env.fetch.0.get(), 1);
+    }
+
+    #[test]
+    fn a_meeting_can_start_during_a_transfer_and_stops_the_download() {
+        let registry = DownloadRegistry::default();
+        let dir = TempDir::new();
+        let baseline = crate::session::testing::Rig::new();
+        let baseline_result = baseline.start().expect("the baseline start succeeds");
+        let baseline_events = baseline.events.all();
+        let baseline_journal = baseline.fake.journal.all();
+        let rig = std::sync::Arc::new(crate::session::testing::Rig::new());
+        let started = std::rc::Rc::new(RefCell::new(None));
+        let started_in_body = started.clone();
+        let rig_for_body = rig.clone();
+        let on_first_read = std::rc::Rc::new(move || {
+            *started_in_body.borrow_mut() = Some(rig_for_body.start());
+        });
+        let calls = std::rc::Rc::new(Cell::new(0));
+        let reads = std::rc::Rc::new(Cell::new(0));
+        let fetch = MeetingStartFetch {
+            calls: calls.clone(),
+            reads: reads.clone(),
+            on_first_read,
+        };
+        let entry = model_store::entry_for("tr").unwrap();
+        let pack = model_store::pack_of(entry);
+        let pack_dir = dir.path().join(entry.pack);
+
+        let result = request_download_with(
+            entry.id,
+            true,
+            &registry,
+            dir.path(),
+            &|| rig.session.is_active(),
+            |prompt| Some(native_confirm::confirmation_for_tests(&prompt.model_id)),
+            |job| {
+                run_transfer_with_live_policy(
+                    job,
+                    || rig.session.privacy_policy(),
+                    |_| GuardedClient::new(fetch, StderrEgressLog::stderr()),
+                )
+            },
+        );
+
+        let actual_start = started
+            .borrow_mut()
+            .take()
+            .expect("body read started a meeting");
+        let actual_start = actual_start.expect("start_meeting succeeds during a download");
+        assert_eq!(
+            baseline_result, actual_start,
+            "both starts return the same Ok shape"
+        );
+        assert_eq!(
+            rig.events.all(),
+            baseline_events,
+            "start events match baseline"
+        );
+        assert_eq!(
+            rig.fake.journal.all(),
+            baseline_journal,
+            "start journal matches baseline"
+        );
+        assert_eq!(calls.get(), 1, "meeting start prevents a second request");
+        assert_eq!(
+            reads.get(),
+            1,
+            "the guarded body prevents another inner read"
+        );
+        for file in pack.files {
+            assert!(!pack_dir.join(format!("{}.part", file.rel_path)).exists());
+        }
+        assert!(!pack_dir.join(".receipt.json").exists());
+        let error = result.expect_err("the in-progress download reports the meeting stop");
+        assert_eq!(error.code, ErrorCode::MeetingRunning);
+        assert_eq!(error.message, "A meeting is running.");
+        assert!(rig.session.is_active(), "the meeting remains started");
+        assert!(!registry.is_running(entry.pack));
+        rig.stop()
+            .expect("stop the session started in the body reader");
+        baseline.stop().expect("stop the baseline session");
     }
 
     #[test]
@@ -905,6 +1073,47 @@ mod tests {
         assert!(policy
             .check_model_download("elsewhere.example.org")
             .is_err());
+    }
+
+    #[test]
+    fn transfer_uses_the_current_policy_after_the_client_is_built() {
+        let mut initial = download_policy();
+        initial.allow_model_host("second.example.net").unwrap();
+        let current = std::rc::Rc::new(RefCell::new(initial.clone()));
+        let fetch = RevokingFetch {
+            policy: current.clone(),
+            calls: Cell::new(0),
+        };
+        let entry = model_store::entry_for("sr").unwrap();
+        let temp = TempDir::new();
+        let job = TransferJob {
+            entry,
+            confirmation: native_confirm::confirmation_for_tests(entry.id),
+            token: CancelToken::default(),
+            pack_dir: temp.path().join(entry.pack),
+        };
+
+        let result = run_transfer_with_live_policy(
+            job,
+            || current.borrow().clone(),
+            |client_policy| {
+                assert!(
+                    client_policy
+                        .check_model_download("second.example.net")
+                        .is_ok(),
+                    "the initial client policy allows the redirect host"
+                );
+                GuardedClient::new(fetch, StderrEgressLog::stderr())
+            },
+        );
+
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("the host is not allowed"),
+            "the redirect must be checked against the revoked current policy"
+        );
     }
 
     #[test]

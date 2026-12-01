@@ -23,24 +23,24 @@
 //! let _ = make::<meeting_core::egress::Permit>();
 //! ```
 //!
-//! ```compile_fail,E0061
-//! // A transport can not be called without a permit.
-//! use meeting_core::egress::{Permit, Transport, TransportError, TransportResponse};
+//! ```compile_fail,E0050
+//! // The Transport signature requires the guard's permit; an impl and call without one do not compile.
+//! use meeting_core::egress::{Transport, TransportError, TransportResponse};
 //! struct Silent;
 //! impl Transport for Silent {
-//!     fn get(&self, _: &Permit, _: &str) -> Result<TransportResponse, TransportError> {
+//!     fn get(&self, _: &str) -> Result<TransportResponse, TransportError> {
 //!         Err(TransportError::Unreachable)
 //!     }
 //! }
 //! let _ = Silent.get("https://models.example.com/a.bin");
 //! ```
 //!
-//! ```compile_fail,E0061
-//! // Calling the streaming transport without the guard's permit is rejected.
+//! ```compile_fail,E0050
+//! // The HttpFetch signature requires the guard's permit; an impl and call without one do not compile.
 //! use meeting_core::egress::{FetchError, FetchRequest, FetchResponse, HttpFetch};
 //! struct Direct;
 //! impl HttpFetch for Direct {
-//!     fn get(&self, _: &meeting_core::egress::Permit, _: &FetchRequest) -> Result<FetchResponse<'_>, FetchError> {
+//!     fn get(&self, _: &FetchRequest) -> Result<FetchResponse<'_>, FetchError> {
 //!         unreachable!()
 //!     }
 //! }
