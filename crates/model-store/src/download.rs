@@ -74,6 +74,11 @@ where
             wanted: entry.id.to_string(),
         });
     }
+    // A meeting session blocks the whole download, also when every file is
+    // already on disk and no request would reach the guard.
+    if policy_source().is_session_active() {
+        return Err(DownloadFailure::MeetingRunning.into());
+    }
 
     ensure_safe_tree(dest, pack)?;
     crate::remove_partial_files(dest).map_err(|_| DownloadFailure::DiskWrite)?;
@@ -1471,6 +1476,25 @@ mod tests {
             "a meeting is running",
         );
         assert!(fetch.calls().is_empty());
+    }
+
+    #[test]
+    fn a_session_before_a_stored_pack_changes_nothing() {
+        let temp = TempDir::new();
+        std::fs::write(temp.path().join("weights.bin"), b"abc").unwrap();
+        std::fs::write(temp.path().join(".receipt.json"), b"old").unwrap();
+        let fetch = FakeFetch::new([]);
+        let mut p = policy();
+        p.set_session_status(meeting_core::protocol::SessionStatus::Running);
+        assert_cause(
+            run(&PACK, &fetch, temp.path(), || p.clone()),
+            "a meeting is running",
+        );
+        assert!(fetch.calls().is_empty());
+        assert_eq!(
+            std::fs::read(temp.path().join(".receipt.json")).unwrap(),
+            b"old"
+        );
     }
 
     #[test]
