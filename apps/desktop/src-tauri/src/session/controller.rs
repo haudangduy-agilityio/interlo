@@ -9,14 +9,20 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use engine_host::live_chain::{Caption, ChainEnd, ChainSink, Clock, Engines, Latency, LiveChain};
+use engine_host::live_chain::{
+    Caption, ChainEnd, ChainSink, Clock, Engines, Latency, LiveChain, Translation,
+    TranslationOutcome,
+};
 use meeting_core::policy::PrivacyPolicy;
 use meeting_core::protocol::SessionStatus;
 
 use crate::commands::meeting::{parse_mode, setup_refusal_message};
 use crate::commands::setup::SetupAnswer;
 use crate::commands::start_checks::{failed_checks, refusal, DeviceFacts};
-use crate::events::{BannerEvent, BannerKind, CaptionEvent, LatencyEvent, RunState, SessionSink};
+use crate::events::{
+    BannerEvent, BannerKind, CaptionEvent, LatencyEvent, LatencyTarget, RunState, SessionSink,
+    TargetStatus,
+};
 use crate::ipc::{
     Direction, ErrorCode, IpcError, IpcResult, MeetingHandle, MeetingMode, SetMuteArgs,
     SetupStatus, StartMeetingArgs,
@@ -217,6 +223,26 @@ struct Forward {
 }
 
 impl Forward {
+    fn caption_event(
+        line_id: u64,
+        source: String,
+        delay_ms: u64,
+        target: String,
+        target_status: TargetStatus,
+        target_delay_ms: Option<u64>,
+    ) -> CaptionEvent {
+        CaptionEvent {
+            line_id: format!("line-{line_id}"),
+            direction: Direction::Out,
+            is_final: true,
+            source,
+            target,
+            target_status,
+            target_delay_ms: target_delay_ms.map(wire_ms),
+            delay_ms: wire_ms(delay_ms),
+        }
+    }
+
     /// Run `send` while this session is the running one.
     fn while_current(&self, send: impl FnOnce(&dyn SessionSink)) {
         let Some(shared) = self.shared.upgrade() else {
@@ -232,22 +258,55 @@ impl Forward {
 impl ChainSink for Forward {
     fn caption(&mut self, caption: Caption) {
         self.while_current(|events| {
-            events.emit_caption(CaptionEvent {
-                line_id: format!("line-{}", caption.line_id),
-                direction: Direction::Out,
-                is_final: true,
-                source: caption.text,
-                target: String::new(),
-                delay_ms: wire_ms(caption.delay_ms),
-            });
+            events.emit_caption(Self::caption_event(
+                caption.line_id,
+                caption.text,
+                caption.delay_ms,
+                String::new(),
+                TargetStatus::Pending,
+                None,
+            ));
         });
     }
 
     fn latency(&mut self, latency: Latency) {
         self.while_current(|events| {
             events.emit_latency(LatencyEvent {
-                p50_ms: wire_ms(latency.p50_ms),
-                p95_ms: wire_ms(latency.p95_ms),
+                p50_ms: wire_ms(latency.source.p50_ms),
+                p95_ms: wire_ms(latency.source.p95_ms),
+                target: latency.target.map(|target| LatencyTarget {
+                    p50_ms: wire_ms(target.p50_ms),
+                    p95_ms: wire_ms(target.p95_ms),
+                }),
+            });
+        });
+    }
+
+    fn translation(&mut self, translation: Translation) {
+        self.while_current(|events| {
+            let (target, status, delay) = match translation.outcome {
+                TranslationOutcome::Done { text, delay_ms } => {
+                    (text, TargetStatus::Done, Some(delay_ms))
+                }
+                TranslationOutcome::Failed => (String::new(), TargetStatus::Failed, None),
+                TranslationOutcome::Empty => (String::new(), TargetStatus::None, None),
+            };
+            events.emit_caption(Self::caption_event(
+                translation.line_id,
+                translation.source_text,
+                translation.source_delay_ms,
+                target,
+                status,
+                delay,
+            ));
+        });
+    }
+
+    fn translation_stopped(&mut self) {
+        self.while_current(|events| {
+            events.emit_banner(BannerEvent {
+                kind: BannerKind::Warning,
+                message: "Translation stopped. Captions keep running in Vietnamese.".to_string(),
             });
         });
     }

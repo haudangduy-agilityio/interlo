@@ -914,7 +914,7 @@ a {
 }
 .caption {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr;
   gap: 12px;
   background: var(--card);
   border: 1px solid var(--line);
@@ -933,17 +933,18 @@ a {
   gap: 4px;
   min-width: 0;
 }
+.caption__src {
+  color: var(--mute);
+}
 .caption__tgt {
   font-size: var(--size-15);
   font-weight: 600;
 }
+.caption__failed {
+  color: var(--warn);
+}
 .caption--partial .caption__src {
   opacity: 0.75;
-}
-@media (max-width: 640px) {
-  .caption {
-    grid-template-columns: 1fr;
-  }
 }
 .surface {
   padding: 12px;

@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { createClient } from "./client";
-import { isCaptionEvent } from "./guards";
+import { isCaptionEvent, isLatencyEvent } from "./guards";
 import { createMockTransport, sampleModels } from "./mockTransport";
 import {
   BANNER_KINDS,
@@ -123,9 +123,14 @@ const CAPTION = {
   isFinal: true,
   source: true,
   target: true,
+  targetStatus: true,
+  targetDelayMs: true,
   delayMs: true,
 } satisfies Record<keyof CaptionEvent, true>;
-const LATENCY = { p50Ms: true, p95Ms: true } satisfies Record<keyof LatencyEvent, true>;
+const LATENCY = { p50Ms: true, p95Ms: true, target: true } satisfies Record<
+  keyof LatencyEvent,
+  true
+>;
 const STATUS = { state: true } satisfies Record<keyof StatusEvent, true>;
 const BANNER = { kind: true, message: true } satisfies Record<keyof BannerEvent, true>;
 
@@ -327,6 +332,26 @@ describe("IPC contract fixtures: rules", () => {
         ok: false,
       });
     }
+  });
+
+  it("guards targetStatus and targetDelayMs, and requires a valid latency target", () => {
+    const caption = asRecord(fixture("events/caption.json"));
+    expect(isCaptionEvent(caption)).toBe(true);
+    const missingStatus = { ...caption };
+    delete missingStatus.targetStatus;
+    expect(isCaptionEvent(missingStatus)).toBe(false);
+    const missingTargetDelay = { ...caption };
+    delete missingTargetDelay.targetDelayMs;
+    expect(isCaptionEvent(missingTargetDelay)).toBe(false);
+    expect(isCaptionEvent({ ...caption, targetStatus: "unknown" })).toBe(false);
+    for (const targetDelayMs of ["1200", false, {}])
+      expect(isCaptionEvent({ ...caption, targetDelayMs })).toBe(false);
+    const latency = asRecord(fixture("events/latency.json"));
+    expect(isLatencyEvent(latency)).toBe(true);
+    expect(isLatencyEvent({ ...latency, target: { p50Ms: 1 } })).toBe(false);
+    const missingTarget = { ...latency };
+    delete missingTarget.target;
+    expect(isLatencyEvent(missingTarget)).toBe(false);
   });
 
   it("lists are newest first", () => {

@@ -50,10 +50,16 @@ export const isCaptionEvent = (v: unknown): v is CaptionEvent =>
   isBoolean(v.isFinal) &&
   isString(v.source) &&
   isString(v.target) &&
+  isOneOf(["pending", "done", "failed", "none"] as const, v.targetStatus) &&
+  (v.targetDelayMs === null || isCount(v.targetDelayMs)) &&
   isCount(v.delayMs);
 
 export const isLatencyEvent = (v: unknown): v is LatencyEvent =>
-  isRecord(v) && isNumber(v.p50Ms) && isNumber(v.p95Ms);
+  isRecord(v) &&
+  isNumber(v.p50Ms) &&
+  isNumber(v.p95Ms) &&
+  (v.target === null ||
+    (isRecord(v.target) && isNumber(v.target.p50Ms) && isNumber(v.target.p95Ms)));
 
 export const isStatusEvent = (v: unknown): v is StatusEvent =>
   isRecord(v) && isOneOf(MEETING_RUN_STATES, v.state);

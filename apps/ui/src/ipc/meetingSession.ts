@@ -3,7 +3,7 @@ import type { StartFailure } from "./startOutcome";
 import type { BannerEvent, CaptionEvent, Direction, LatencyEvent, MeetingRunState } from "./types";
 
 /** A line of the session: the caption and, when a caption event made it, that event's delay. */
-export type SessionCaption = Caption & { delayMs?: number };
+export type SessionCaption = Caption & { delayMs?: number; targetDelayMs?: number };
 
 /** Everything the live screen, subtitle bar and compact panel show about the running meeting. */
 export interface SessionState {
@@ -64,10 +64,11 @@ export function latestIncomingCaption(captions: readonly Caption[]): Caption | n
   return null;
 }
 
-/** A final line without a translation waits for none. */
+/** A line waits only while the shell says its translation is pending. */
 function translationStatusOf(e: CaptionEvent): Caption["translationStatus"] {
-  if (e.target.length > 0) return e.isFinal ? "final" : "partial";
-  return e.isFinal ? null : "pending";
+  if (e.targetStatus === "done") return e.isFinal ? "final" : "partial";
+  if (e.targetStatus === "failed") return "failed";
+  return e.targetStatus === "pending" ? "pending" : null;
 }
 
 export function captionFromEvent(e: CaptionEvent, startMs: number): SessionCaption {
@@ -82,6 +83,9 @@ export function captionFromEvent(e: CaptionEvent, startMs: number): SessionCapti
     targetLanguage: null,
     translationStatus: translationStatusOf(e),
     delayMs: e.delayMs,
+    ...(e.targetStatus === "done" && e.targetDelayMs !== null
+      ? { targetDelayMs: e.targetDelayMs }
+      : {}),
   };
 }
 
@@ -115,7 +119,17 @@ function withCaption(state: SessionState, event: CaptionEvent, nowMs: number): S
   }
   // A later event for the same line keeps the line's first start time.
   const next = state.captions.slice();
-  next[index] = { ...caption, startMs: state.captions[index].startMs };
+  const previous = state.captions[index];
+  next[index] =
+    previous.sourceStatus === "final"
+      ? {
+          ...previous,
+          targetText: caption.targetText,
+          targetLanguage: caption.targetLanguage,
+          translationStatus: caption.translationStatus,
+          targetDelayMs: caption.targetDelayMs,
+        }
+      : { ...caption, startMs: previous.startMs };
   return { ...state, captions: next };
 }
 
@@ -136,8 +150,14 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       };
     case "status":
       if (action.state === "idle") {
+        const captions = state.captions.map((caption) =>
+          caption.translationStatus === "pending"
+            ? { ...caption, translationStatus: null }
+            : caption,
+        );
         return {
           ...state,
+          captions,
           status: "idle",
           meetingId: null,
           startedAtMs: null,

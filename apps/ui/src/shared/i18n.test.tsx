@@ -25,7 +25,7 @@ describe("translate", () => {
   it("gives the English text and fills in {name} values", () => {
     expect(translate("en", "nav.home")).toBe("Today");
     expect(translate("en", "live.latency", { p50: 820, p95: 1450 })).toBe(
-      "Latency: median 820 ms, 95th percentile 1450 ms.",
+      "Vietnamese latency: median 820 ms, 95th percentile 1450 ms.",
     );
   });
 

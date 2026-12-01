@@ -1,6 +1,9 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createElement } from "react";
+import { CaptionList } from "../features/live/CaptionList";
 
 // AC-03: a colour, radius, shadow or type size is a token. Only the token file holds literal values.
 const SRC = fileURLToPath(new URL("../", import.meta.url));
@@ -62,5 +65,37 @@ describe("tokens only (AC-03)", () => {
       { path: `${SRC}c.css`, text: ".c { border-radius: 50%; font-size: 13px; }" },
     ];
     expect(literalProblems(planted)).toHaveLength(4);
+  });
+});
+
+describe("caption layout (SL-02)", () => {
+  it("caption_is_one_column_source_first", () => {
+    const css = readFileSync(`${SRC}styles.css`, "utf8");
+    const captionRule = css.match(/\.caption\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(captionRule).toMatch(/grid-template-columns:\s*1fr\s*;/);
+    const html = renderToStaticMarkup(
+      createElement(CaptionList, {
+        captions: [
+          {
+            segmentId: "layout",
+            sourceId: "outgoing",
+            startMs: 0,
+            sourceText: "Vietnamese",
+            sourceStatus: "final",
+            targetText: "English",
+            targetLanguage: "en",
+            translationStatus: "final",
+          },
+        ],
+      }),
+    );
+    expect(html.indexOf("caption__src")).toBeLessThan(html.indexOf("caption__tgt"));
+    const sourceRule = css.match(/\.caption__src\s*\{([^}]*)\}/)?.[1] ?? "";
+    expect(sourceRule).toContain("color: var(--mute)");
+    // The class has a rule of its own and shares one with the source.
+    const targetRule = [...css.matchAll(/\.caption__tgt\s*\{([^}]*)\}/g)].map((m) => m[1]).join("");
+    expect(targetRule).toContain("font-size: var(--size-15)");
+    expect(targetRule).toMatch(/font-weight:\s*(?:bold|[6-9]00)/);
+    expect(css).toMatch(/\.caption__failed\s*\{[^}]*color:\s*var\(--warn\)/s);
   });
 });

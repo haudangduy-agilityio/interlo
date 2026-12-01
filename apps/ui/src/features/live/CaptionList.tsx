@@ -25,20 +25,27 @@ const SPEAKER_KEY: Record<string, MessageKey> = {
 // still counts as being at the end.
 const AT_BOTTOM_TOLERANCE_PX = 24;
 
-/** Shown in the translation column of a final session line that has no translation. */
-const NO_TRANSLATION = "\u2014";
-
 const CaptionRow = memo(function CaptionRow({ caption: c }: { caption: SessionCaption }) {
   const t = useT();
   const speakerKey = SPEAKER_KEY[c.sourceId];
-  const untranslated = c.delayMs !== undefined && c.sourceStatus === "final";
-  const waiting = c.translationStatus ? t(STATUS_KEY[c.translationStatus]) : "…";
+  const waiting = c.translationStatus
+    ? t(STATUS_KEY[c.translationStatus])
+    : c.delayMs !== undefined && c.sourceStatus === "final"
+      ? t("caption.status.notTranslated")
+      : "…";
+  const sourceLang = c.sourceId === INCOMING_SOURCE_ID ? "EN" : "VI";
+  const targetLang = c.sourceId === INCOMING_SOURCE_ID ? "VI" : "EN";
   return (
     <li className={`caption caption--${c.sourceStatus}`}>
       <div className="caption__src">
         <span className="caption__meta">
           {formatMs(c.startMs)} · {speakerKey ? t(speakerKey) : c.sourceId}
-          {c.delayMs === undefined ? null : ` · ${t("caption.delay", { ms: c.delayMs })}`}
+          {c.delayMs === undefined
+            ? null
+            : ` · ${t("caption.delay", { lang: sourceLang, ms: c.delayMs })}`}
+          {c.targetDelayMs !== undefined
+            ? ` · ${t("caption.delay", { lang: targetLang, ms: c.targetDelayMs })}`
+            : null}
         </span>
         <span>{c.sourceText}</span>
         {c.sourceStatus !== "final" && (
@@ -49,7 +56,9 @@ const CaptionRow = memo(function CaptionRow({ caption: c }: { caption: SessionCa
         {c.targetText !== null ? (
           <span>{c.targetText}</span>
         ) : (
-          <span className="muted">{untranslated ? NO_TRANSLATION : waiting}</span>
+          <span className={c.translationStatus === "failed" ? "caption__failed" : "muted"}>
+            {waiting}
+          </span>
         )}
       </div>
     </li>
@@ -57,7 +66,7 @@ const CaptionRow = memo(function CaptionRow({ caption: c }: { caption: SessionCa
 });
 
 /**
- * Two-column caption list: source on the left, translation on the right.
+ * One-column caption list: source first, translation below.
  * Partial source text is styled as provisional. A null target means no
  * translation matches the current source revision yet. A row renders again only
  * when its own caption object changes; the session keeps the other objects as they are.

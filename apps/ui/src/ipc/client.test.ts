@@ -180,6 +180,8 @@ describe("events", () => {
       isFinal: true,
       source: "Hello",
       target: "Xin chào",
+      targetStatus: "done",
+      targetDelayMs: 1200,
       delayMs: 450,
     };
     transport.emit("meeting://caption", event);

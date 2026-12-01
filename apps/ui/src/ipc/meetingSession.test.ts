@@ -24,10 +24,134 @@ const partial: CaptionEvent = {
   isFinal: false,
   source: "We can",
   target: "",
+  targetStatus: "pending",
+  targetDelayMs: null,
   delayMs: 300,
 };
 
 describe("sessionReducer", () => {
+  it("translation_update_keeps_source_and_row", () => {
+    const sourceEvent: CaptionEvent = {
+      lineId: "translation-row",
+      direction: "out",
+      isFinal: true,
+      source: "Giữ nguyên câu nguồn",
+      target: "",
+      targetStatus: "pending",
+      targetDelayMs: null,
+      delayMs: 450,
+    };
+    const first = sessionReducer(running, {
+      type: "caption",
+      event: sourceEvent,
+      nowMs: 3000,
+    });
+    const done = sessionReducer(first, {
+      type: "caption",
+      event: {
+        ...sourceEvent,
+        source: "nguồn đã đổi sai",
+        delayMs: 999,
+        target: "English translation",
+        targetStatus: "done",
+        targetDelayMs: 1200,
+      },
+      nowMs: 9000,
+    });
+    expect(done.captions).toEqual([
+      {
+        segmentId: "translation-row",
+        sourceId: "outgoing",
+        startMs: 2000,
+        sourceText: "Giữ nguyên câu nguồn",
+        sourceStatus: "final",
+        targetText: "English translation",
+        targetLanguage: null,
+        translationStatus: "final",
+        delayMs: 450,
+        targetDelayMs: 1200,
+      },
+    ]);
+  });
+
+  it("end_of_session_marks_pending_not_translated", () => {
+    const event = (
+      lineId: string,
+      targetStatus: CaptionEvent["targetStatus"],
+      target: string,
+    ): CaptionEvent => ({
+      lineId,
+      direction: "out",
+      isFinal: true,
+      source: lineId,
+      target,
+      targetStatus,
+      targetDelayMs: targetStatus === "done" ? 1000 : null,
+      delayMs: 450,
+    });
+    const stateWithEvents = [
+      event("pending", "pending", ""),
+      event("done", "done", "English"),
+      event("failed", "failed", ""),
+    ].reduce(
+      (s, e, i) => sessionReducer(s, { type: "caption", event: e, nowMs: 2000 + i }),
+      running,
+    );
+    expect(stateWithEvents.captions.map((c) => [c.translationStatus, c.targetDelayMs])).toEqual([
+      ["pending", undefined],
+      ["final", 1000],
+      ["failed", undefined],
+    ]);
+    const expected = {
+      ...stateWithEvents,
+      status: "idle" as const,
+      meetingId: null,
+      startedAtMs: null,
+      captions: [
+        {
+          segmentId: "pending",
+          sourceId: "outgoing",
+          startMs: 1000,
+          sourceText: "pending",
+          sourceStatus: "final",
+          targetText: null,
+          targetLanguage: null,
+          translationStatus: null,
+          delayMs: 450,
+        },
+        {
+          segmentId: "done",
+          sourceId: "outgoing",
+          startMs: 1001,
+          sourceText: "done",
+          sourceStatus: "final",
+          targetText: "English",
+          targetLanguage: null,
+          translationStatus: "final",
+          delayMs: 450,
+          targetDelayMs: 1000,
+        },
+        {
+          segmentId: "failed",
+          sourceId: "outgoing",
+          startMs: 1002,
+          sourceText: "failed",
+          sourceStatus: "final",
+          targetText: null,
+          targetLanguage: null,
+          translationStatus: "failed",
+          delayMs: 450,
+        },
+      ],
+    };
+    // Stop and a self-ended session both deliver the idle status event.
+    const stopping = sessionReducer(stateWithEvents, { type: "status", state: "stopping" });
+    const stopped = sessionReducer(stopping, { type: "status", state: "idle" });
+    const selfEnded = sessionReducer(stateWithEvents, { type: "status", state: "idle" });
+    expect(stopped).toEqual(expected);
+    expect(selfEnded).toEqual(expected);
+  });
+
   it("maps a caption event to a protocol caption and updates it by line id", () => {
     const first = sessionReducer(running, { type: "caption", event: partial, nowMs: 3500 });
     expect(first.captions).toEqual([
@@ -57,7 +181,10 @@ describe("sessionReducer", () => {
   });
 
   it("a final line without a translation waits for none", () => {
-    const caption = captionFromEvent({ ...partial, isFinal: true, target: "" }, 0);
+    const caption = captionFromEvent(
+      { ...partial, isFinal: true, target: "", targetStatus: "none" },
+      0,
+    );
     expect(caption.targetText).toBeNull();
     expect(caption.translationStatus).toBeNull();
   });
@@ -99,6 +226,8 @@ describe("sessionReducer caption cap", () => {
     isFinal: true,
     source: `Line ${n}`,
     target: "",
+    targetStatus: "pending",
+    targetDelayMs: null,
     delayMs: 300,
   });
 
@@ -119,12 +248,18 @@ describe("sessionReducer caption cap", () => {
     }
     state = sessionReducer(state, {
       type: "caption",
-      event: { ...event(30), source: "Line 30 corrected" },
+      event: {
+        ...event(30),
+        target: "Line 30 in English",
+        targetStatus: "done",
+        targetDelayMs: 900,
+      },
       nowMs: 3000,
     });
     expect(state.captions).toHaveLength(60);
     expect(state.captions[0].segmentId).toBe("l1");
-    expect(state.captions[29].sourceText).toBe("Line 30 corrected");
+    expect(state.captions[29].sourceText).toBe("Line 30");
+    expect(state.captions[29].targetText).toBe("Line 30 in English");
   });
 
   it("applies a batch of caption events in order, like single events", () => {
@@ -143,6 +278,8 @@ describe("sessionReducer late update for an evicted line", () => {
     isFinal: false,
     source,
     target: "",
+    targetStatus: "pending",
+    targetDelayMs: null,
     delayMs: 300,
   });
   const feed = (state: SessionState, from: number, to: number): SessionState => {
@@ -209,6 +346,8 @@ describe("latestIncomingCaption", () => {
       isFinal: true,
       source: id,
       target: "",
+      targetStatus: "pending",
+      targetDelayMs: null,
       delayMs: 300,
     });
     let state = running;

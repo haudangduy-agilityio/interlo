@@ -12,6 +12,7 @@
 pub mod error;
 pub mod language_gate;
 pub mod live_chain;
+pub mod live_translate;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 pub mod onnx_asr;

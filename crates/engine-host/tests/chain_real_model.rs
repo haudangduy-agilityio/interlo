@@ -12,7 +12,7 @@
 use engine_host::live_chain::{
     Caption, ChainEnd, ChainSink, Engines, FrameSource, Latency, LiveChain, MonotonicClock,
 };
-use engine_host::{OnnxRecognizer, OnnxVad, Vad, FRAME_SAMPLES};
+use engine_host::{OnnxRecognizer, OnnxTranslator, OnnxVad, Vad, FRAME_SAMPLES};
 use meeting_core::policy::PrivacyPolicy;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -171,6 +171,8 @@ impl FrameSource for Stream {
 #[derive(Default)]
 struct Heard {
     captions: Vec<Caption>,
+    translations: Vec<engine_host::live_chain::Translation>,
+    latencies: Vec<Latency>,
     failures: usize,
     ends: Vec<ChainEnd>,
 }
@@ -183,7 +185,13 @@ impl ChainSink for Sink {
         self.0.lock().unwrap().captions.push(caption);
     }
 
-    fn latency(&mut self, _latency: Latency) {}
+    fn latency(&mut self, latency: Latency) {
+        self.0.lock().unwrap().latencies.push(latency);
+    }
+    fn translation(&mut self, translation: engine_host::live_chain::Translation) {
+        self.0.lock().unwrap().translations.push(translation);
+    }
+    fn translation_stopped(&mut self) {}
 
     fn recognition_failed(&mut self) {
         self.0.lock().unwrap().failures += 1;
@@ -210,7 +218,7 @@ fn real_model_test_fails_when_a_file_is_missing() {
 }
 
 #[test]
-fn real_chain_captions_the_test_sentence() -> TestResult {
+fn real_chain_translates_the_test_sentence() -> TestResult {
     let Some(dir) = models_dir() else {
         return Ok(());
     };
@@ -223,6 +231,14 @@ fn real_chain_captions_the_test_sentence() -> TestResult {
     ] {
         require(&dir, &format!("M1-35/asr/{name}"))?;
     }
+    for name in [
+        "encoder.onnx",
+        "decoder.onnx",
+        "tokenizer.json",
+        "config.json",
+    ] {
+        require(&dir, &format!("M1-35/translation/{name}"))?;
+    }
     let speech = read_wav(&require(&dir, "M1-36/vi_001.wav")?)?;
     let mut samples = vec![0.0_f32; LEAD_IN_SAMPLES];
     samples.extend_from_slice(&speech);
@@ -231,6 +247,7 @@ fn real_chain_captions_the_test_sentence() -> TestResult {
     let engines = Engines::new(
         Box::new(OnnxVad::open(&detector)?),
         Box::new(OnnxRecognizer::open(&dir.join("M1-35/asr"))?),
+        Box::new(OnnxTranslator::open(&dir.join("M1-35/translation"))?),
         Arc::new(RwLock::new(PrivacyPolicy::local_only())),
     )?;
     let drained = Arc::new(AtomicU32::new(0));
@@ -246,7 +263,10 @@ fn real_chain_captions_the_test_sentence() -> TestResult {
         Box::new(sink.clone()),
     )?;
     let started = Instant::now();
-    while drained.load(Ordering::SeqCst) < 2 || chain.pending_spans() > 0 {
+    while drained.load(Ordering::SeqCst) < 2
+        || chain.pending_spans() > 0
+        || sink.0.lock().unwrap().translations.is_empty()
+    {
         assert!(started.elapsed() < WAIT, "the chain did not finish");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -255,7 +275,7 @@ fn real_chain_captions_the_test_sentence() -> TestResult {
     let heard = sink.0.lock().unwrap();
     assert_eq!((heard.failures, heard.ends.as_slice()), (0, &[][..]));
     for caption in &heard.captions {
-        println!("caption: {} ({} ms)", caption.text, caption.delay_ms);
+        println!("caption delay: {} ms", caption.delay_ms);
     }
     let text = heard
         .captions
@@ -268,6 +288,25 @@ fn real_chain_captions_the_test_sentence() -> TestResult {
     println!("words correct: {correct} of {}", words(&expected).len());
     assert_eq!(words(&expected).len(), 15);
     assert!(correct >= PASS_WORDS, "{correct} words correct");
+    assert_eq!(heard.captions.len(), 1, "expected one caption line");
+    assert_eq!(heard.translations.len(), 1, "expected one translation line");
+    let caption = &heard.captions[0];
+    let translation = &heard.translations[0];
+    assert_eq!(translation.line_id, caption.line_id);
+    assert_eq!(translation.source_delay_ms, caption.delay_ms);
+    let (text, delay_ms) = match &translation.outcome {
+        engine_host::live_chain::TranslationOutcome::Done { text, delay_ms } => (text, delay_ms),
+        _ => return Err("translation did not complete".into()),
+    };
+    assert!(!text.trim().is_empty(), "translation text is empty");
+    assert!(*delay_ms >= caption.delay_ms);
+    println!("translation delay: {delay_ms} ms");
+    let latency = heard.latencies.last().expect("latency report");
+    let target = latency.target.expect("target latency report");
+    println!(
+        "target latency p50/p95: {}/{} ms",
+        target.p50_ms, target.p95_ms
+    );
     Ok(())
 }
 

@@ -52,6 +52,8 @@ describe("SessionProvider caption events", () => {
           isFinal: true,
           source: `Line ${n}`,
           target: "",
+          targetStatus: "pending",
+          targetDelayMs: null,
           delayMs: 450,
         }),
       );

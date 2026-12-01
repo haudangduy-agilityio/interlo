@@ -1,21 +1,22 @@
 //! The speech chain of one session: samples in, captions out.
 //!
-//! Two worker threads. The reader takes samples from the source, runs the voice
-//! activity detector, builds the spans and checks the source for a failure. The
-//! recognition thread takes the spans in order, so a slow recognizer never stops
-//! the reader. Waiting spans have no fixed bound.
+//! Three worker threads. The reader takes samples from the source, runs the voice
+//! activity detector, builds spans and checks for source failure. Recognition
+//! emits captions and queues their text; translation processes that queue in
+//! order. Slow engines do not block the reader. Waiting spans have no fixed bound.
 //!
 //! Every call of the sink happens under one gate lock, and `stop` closes the
 //! gate under that lock: nothing is sent after `stop` returns, and `stop` does
 //! not wait for a running engine call. `ChainSink` states what a sink must
 //! not do.
 //!
-//! The chain opens no connection, writes no file and logs no text.
+//! The chain opens no connection, writes no file and logs no sentence text.
 
 use crate::error::EngineError;
+use crate::live_translate::{self, TranslationJob};
 use crate::registry::EngineRegistry;
 use crate::speech_events::{SpeechConfig, SpeechDetector, FRAME_SAMPLES};
-use crate::traits::{Recognizer, Vad};
+use crate::traits::{Recognizer, Translator, Vad};
 use crate::utterance::{Span, SpanBuilder};
 use meeting_core::policy::PrivacyPolicy;
 use std::collections::VecDeque;
@@ -79,8 +80,66 @@ pub struct Caption {
 /// Nearest-rank percentiles of the delays of this session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Latency {
+    pub source: Percentiles,
+    pub target: Option<Percentiles>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Percentiles {
     pub p50_ms: u64,
     pub p95_ms: u64,
+}
+
+#[derive(Default)]
+pub(super) struct LatencySamples {
+    source: Vec<u64>,
+    target: Vec<u64>,
+}
+
+impl LatencySamples {
+    pub(super) fn add_source(&mut self, delay_ms: u64) -> Latency {
+        insert_delay(&mut self.source, delay_ms);
+        self.snapshot()
+    }
+
+    pub(super) fn add_target(&mut self, delay_ms: u64) -> Latency {
+        insert_delay(&mut self.target, delay_ms);
+        self.snapshot()
+    }
+
+    fn snapshot(&self) -> Latency {
+        Latency {
+            source: percentiles(&self.source),
+            target: (!self.target.is_empty()).then(|| percentiles(&self.target)),
+        }
+    }
+}
+
+fn insert_delay(delays: &mut Vec<u64>, delay_ms: u64) {
+    let at = delays.partition_point(|delay| *delay <= delay_ms);
+    delays.insert(at, delay_ms);
+}
+
+fn percentiles(delays: &[u64]) -> Percentiles {
+    Percentiles {
+        p50_ms: nearest_rank(delays, 50),
+        p95_ms: nearest_rank(delays, 95),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Translation {
+    pub line_id: u64,
+    pub source_text: String,
+    pub source_delay_ms: u64,
+    pub outcome: TranslationOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranslationOutcome {
+    Done { text: String, delay_ms: u64 },
+    Empty,
+    Failed,
 }
 
 /// Why the chain ended by itself.
@@ -88,8 +147,8 @@ pub struct Latency {
 pub enum ChainEnd {
     /// The source reported a failure.
     SourceLost,
-    /// The voice activity detector failed, a worker thread panicked, or an
-    /// engine is broken by an earlier panic. The caller drops the engines.
+    /// The detector or recognizer failed, or a non-translation worker panicked.
+    /// The caller drops the engines.
     Failed,
 }
 
@@ -99,47 +158,55 @@ pub enum ChainEnd {
 pub trait ChainSink: Send {
     fn caption(&mut self, caption: Caption);
     fn latency(&mut self, latency: Latency);
+    fn translation(&mut self, translation: Translation);
+    fn translation_stopped(&mut self);
     /// One span could not be recognized, also at the second call.
     fn recognition_failed(&mut self);
     /// The chain ended by itself. No call follows this one.
     fn ended(&mut self, end: ChainEnd);
 }
 
-/// The loaded engines of the chain, shared by every session. The detector and
-/// the recognizer each sit in their own registry, behind their own lock, because
-/// one registry cannot lend two engines at the same time.
+/// The loaded engines of the chain, shared by every session. Each engine has
+/// its own registry and lock because one registry cannot lend two engines at once.
 pub struct Engines {
     detector: Mutex<EngineRegistry>,
     recognizer: Mutex<EngineRegistry>,
-    policy: Arc<RwLock<PrivacyPolicy>>,
+    pub(super) translator: Mutex<EngineRegistry>,
+    pub(super) policy: Arc<RwLock<PrivacyPolicy>>,
 }
 
 impl Engines {
-    /// Register both engines. The privacy policy decides whether each may enter.
+    /// Register the engines. The privacy policy decides whether each may enter.
     pub fn new(
         vad: Box<dyn Vad>,
         recognizer: Box<dyn Recognizer>,
+        translator: Box<dyn Translator>,
         policy: Arc<RwLock<PrivacyPolicy>>,
     ) -> Result<Self, EngineError> {
         let mut detectors = EngineRegistry::new();
         let mut recognizers = EngineRegistry::new();
+        let mut translators = EngineRegistry::new();
         {
             let rules = read(&policy);
             detectors.set_vad(vad, &rules)?;
             recognizers.set_recognizer(recognizer, &rules)?;
+            translators.set_translator(translator, &rules)?;
         }
         Ok(Self {
             detector: Mutex::new(detectors),
             recognizer: Mutex::new(recognizers),
+            translator: Mutex::new(translators),
             policy,
         })
     }
 
-    /// True once a call of the detector or the recognizer panicked. The caller
+    /// True once a call of any engine panicked. The caller
     /// then drops these engines and loads new ones. A panic in a call that
     /// outlives its session sends no `ended`, so ask before a new session.
     pub fn is_broken(&self) -> bool {
-        self.detector.is_poisoned() || self.recognizer.is_poisoned()
+        self.detector.is_poisoned()
+            || self.recognizer.is_poisoned()
+            || self.translator.is_poisoned()
     }
 }
 
@@ -151,7 +218,7 @@ impl std::fmt::Debug for Engines {
 
 /// The gate and the queue of a session stay usable after a panic: it ends that
 /// session. The engine locks are different, see `lock_registry`.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -163,7 +230,7 @@ fn lock_registry(
     registry.lock().map_err(|_| ChainEnd::Failed)
 }
 
-fn read(policy: &RwLock<PrivacyPolicy>) -> RwLockReadGuard<'_, PrivacyPolicy> {
+pub(super) fn read(policy: &RwLock<PrivacyPolicy>) -> RwLockReadGuard<'_, PrivacyPolicy> {
     policy.read().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -174,26 +241,80 @@ struct Waiting {
     ended_ms: u64,
 }
 
-/// What the two threads and the owner of the session share.
-struct Shared {
+pub(super) struct WorkQueue<T> {
+    items: Mutex<VecDeque<T>>,
+    ready: Condvar,
+}
+
+impl<T> WorkQueue<T> {
+    fn new() -> Self {
+        Self {
+            items: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn push(&self, item: T, closed: &AtomicBool) -> bool {
+        let mut items = lock(&self.items);
+        if closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        items.push_back(item);
+        drop(items);
+        self.ready.notify_one();
+        true
+    }
+
+    pub(super) fn next(&self, closed: &AtomicBool) -> Option<T> {
+        let mut items = lock(&self.items);
+        loop {
+            if closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            if let Some(item) = items.pop_front() {
+                return Some(item);
+            }
+            items = self
+                .ready
+                .wait(items)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn clear(&self) -> usize {
+        let mut items = lock(&self.items);
+        let count = items.len();
+        items.clear();
+        drop(items);
+        self.ready.notify_all();
+        count
+    }
+}
+
+/// State shared by the three workers and the owner of the session.
+pub(super) struct Shared {
     /// Written only to close, and under the gate lock by `stop` and `end`.
-    closed: AtomicBool,
+    pub(super) closed: AtomicBool,
     gate: Mutex<Box<dyn ChainSink>>,
-    queue: Mutex<VecDeque<Waiting>>,
-    queued: Condvar,
+    queue: WorkQueue<Waiting>,
+    pub(super) translations: WorkQueue<TranslationJob>,
     pending: AtomicUsize,
+    pub(super) latency: Mutex<LatencySamples>,
 }
 
 impl Shared {
-    fn is_closed(&self) -> bool {
+    pub(super) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
 
     /// Call the sink, unless the session is closed.
-    fn send(&self, call: impl FnOnce(&mut dyn ChainSink)) {
+    pub(super) fn send(&self, call: impl FnOnce(&mut dyn ChainSink)) -> bool {
         let mut sink = lock(&self.gate);
         if !self.is_closed() {
             call(sink.as_mut());
+            true
+        } else {
+            false
         }
     }
 
@@ -203,7 +324,7 @@ impl Shared {
             let _gate = lock(&self.gate);
             self.closed.store(true, Ordering::SeqCst);
         }
-        self.drop_waiting();
+        self.drop_queued();
     }
 
     /// Close the gate and tell the sink why the chain ended, one time.
@@ -215,44 +336,25 @@ impl Shared {
             }
             sink.ended(end);
         }
-        self.drop_waiting();
+        self.drop_queued();
     }
 
     /// Free the audio of the waiting spans and wake the recognition thread.
-    fn drop_waiting(&self) {
-        let mut queue = lock(&self.queue);
-        self.pending.fetch_sub(queue.len(), Ordering::SeqCst);
-        queue.clear();
-        drop(queue);
-        self.queued.notify_all();
+    fn drop_queued(&self) {
+        self.pending.fetch_sub(self.queue.clear(), Ordering::SeqCst);
+        self.translations.clear();
     }
 
     fn add(&self, waiting: Waiting) {
-        let mut queue = lock(&self.queue);
-        if self.is_closed() {
-            return;
-        }
         self.pending.fetch_add(1, Ordering::SeqCst);
-        queue.push_back(waiting);
-        drop(queue);
-        self.queued.notify_all();
+        if !self.queue.push(waiting, &self.closed) {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// The oldest waiting span, or `None` once the session is closed.
     fn next(&self) -> Option<Waiting> {
-        let mut queue = lock(&self.queue);
-        loop {
-            if self.is_closed() {
-                return None;
-            }
-            if let Some(waiting) = queue.pop_front() {
-                return Some(waiting);
-            }
-            queue = self
-                .queued
-                .wait(queue)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+        self.queue.next(&self.closed)
     }
 }
 
@@ -358,7 +460,6 @@ impl Drop for Done<'_> {
 fn recognize_spans(shared: &Shared, engines: &Engines, clock: &dyn Clock) -> Result<(), ChainEnd> {
     /// Line numbers of the whole program run.
     static NEXT_LINE: AtomicU64 = AtomicU64::new(1);
-    let mut delays: Vec<u64> = Vec::new();
     while let Some(Waiting { span, ended_ms }) = shared.next() {
         let _done = Done(&shared.pending);
         let text = recognize(shared, engines, &span.samples)?;
@@ -366,23 +467,33 @@ fn recognize_spans(shared: &Shared, engines: &Engines, clock: &dyn Clock) -> Res
         // The audio of the span is not needed after its call.
         drop(span);
         match text {
-            None => shared.send(|sink| sink.recognition_failed()),
+            None => {
+                shared.send(|sink| sink.recognition_failed());
+            }
             Some(text) if text.trim().is_empty() => {}
             Some(text) => {
-                let at = delays.partition_point(|delay| *delay <= delay_ms);
-                delays.insert(at, delay_ms);
-                let latency = Latency {
-                    p50_ms: nearest_rank(&delays, 50),
-                    p95_ms: nearest_rank(&delays, 95),
-                };
-                shared.send(|sink| {
+                let line_id = NEXT_LINE.fetch_add(1, Ordering::Relaxed);
+                let source_text = text.clone();
+                let sent = shared.send(|sink| {
+                    let latency = lock(&shared.latency).add_source(delay_ms);
                     sink.caption(Caption {
-                        line_id: NEXT_LINE.fetch_add(1, Ordering::Relaxed),
+                        line_id,
                         text,
                         delay_ms,
                     });
                     sink.latency(latency);
                 });
+                if sent {
+                    shared.translations.push(
+                        TranslationJob {
+                            line_id,
+                            source_text,
+                            source_delay_ms: delay_ms,
+                            ended_ms,
+                        },
+                        &shared.closed,
+                    );
+                }
             }
         }
     }
@@ -412,7 +523,7 @@ pub struct LiveChain {
 }
 
 impl LiveChain {
-    /// Start the two threads of one session.
+    /// Start the reader, recognition and translation threads of one session.
     pub fn start(
         source: Box<dyn FrameSource>,
         engines: Arc<Engines>,
@@ -423,9 +534,10 @@ impl LiveChain {
             shared: Arc::new(Shared {
                 closed: AtomicBool::new(false),
                 gate: Mutex::new(sink),
-                queue: Mutex::new(VecDeque::new()),
-                queued: Condvar::new(),
+                queue: WorkQueue::new(),
+                translations: WorkQueue::new(),
                 pending: AtomicUsize::new(0),
+                latency: Mutex::new(LatencySamples::default()),
             }),
         };
         let started_ms = clock.now_ms();
@@ -434,6 +546,14 @@ impl LiveChain {
         spawn("live-recognizer", move || {
             guarded(&shared, || {
                 recognize_spans(&shared, &recognizer_engines, recognizer_clock.as_ref())
+            });
+        })?;
+        let (shared, translator_engines) = (Arc::clone(&chain.shared), Arc::clone(&engines));
+        let translator_clock = Arc::clone(&clock);
+        spawn("live-translator", move || {
+            let worker_shared = Arc::clone(&shared);
+            guarded(shared.as_ref(), || {
+                live_translate::run(worker_shared, translator_engines, translator_clock)
             });
         })?;
         let shared = Arc::clone(&chain.shared);
@@ -458,7 +578,7 @@ impl LiveChain {
     pub fn cancel(&self) {
         // No gate lock here: the caller may hold a lock that the sink takes.
         self.shared.closed.store(true, Ordering::SeqCst);
-        self.shared.drop_waiting();
+        self.shared.drop_queued();
     }
 
     /// Spans that wait for the recognizer or are in its call.
@@ -483,7 +603,7 @@ impl std::fmt::Debug for LiveChain {
 }
 
 /// The nearest-rank percentile of `sorted`, which holds at least one value.
-fn nearest_rank(sorted: &[u64], percent: usize) -> u64 {
+pub(super) fn nearest_rank(sorted: &[u64], percent: usize) -> u64 {
     let rank = (percent * sorted.len()).div_ceil(100).max(1);
     sorted.get(rank - 1).copied().unwrap_or_default()
 }
@@ -491,7 +611,7 @@ fn nearest_rank(sorted: &[u64], percent: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traits::{Engine, Recognition};
+    use crate::traits::{Engine, Recognition, Translator};
     use meeting_core::policy::Provider;
     use meeting_core::protocol::Language;
     use std::sync::mpsc::{channel, Receiver, Sender};
@@ -659,6 +779,52 @@ mod tests {
         Panic,
     }
 
+    enum TranslationReply {
+        Ok(&'static str),
+        Err,
+        Panic,
+    }
+
+    struct HeldTranslator {
+        provider: Provider,
+        calls: Sender<String>,
+        replies: Receiver<TranslationReply>,
+        count: Arc<AtomicUsize>,
+        finished: Sender<()>,
+    }
+
+    impl Engine for HeldTranslator {
+        fn provider(&self) -> &Provider {
+            &self.provider
+        }
+    }
+
+    impl Translator for HeldTranslator {
+        fn translate(
+            &mut self,
+            text: &str,
+            from: Language,
+            to: Language,
+        ) -> Result<String, EngineError> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            let _ = self.calls.send(format!("{from:?}->{to:?}:{text}"));
+            match self.replies.recv_timeout(WAIT) {
+                Ok(TranslationReply::Ok(text)) => {
+                    let _ = self.finished.send(());
+                    Ok(text.to_string())
+                }
+                Ok(TranslationReply::Err) | Err(_) => {
+                    let _ = self.finished.send(());
+                    Err(EngineError::Backend("scripted".into()))
+                }
+                Ok(TranslationReply::Panic) => {
+                    let _ = self.finished.send(());
+                    panic!("scripted translator panic")
+                }
+            }
+        }
+    }
+
     /// A recognizer that reports each call and then waits for the test's answer.
     struct HeldRecognizer {
         provider: Provider,
@@ -696,7 +862,9 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     enum Sent {
         Caption(Caption),
-        Latency(u64, u64),
+        Latency(Latency),
+        Translation(Translation),
+        TranslationStopped,
         RecognitionFailed,
         Ended(ChainEnd),
     }
@@ -723,7 +891,7 @@ mod tests {
             self.all()
                 .into_iter()
                 .filter_map(|sent| match sent {
-                    Sent::Latency(p50, p95) => Some((p50, p95)),
+                    Sent::Latency(value) => Some((value.source.p50_ms, value.source.p95_ms)),
                     _ => None,
                 })
                 .collect()
@@ -745,10 +913,14 @@ mod tests {
         }
 
         fn latency(&mut self, latency: Latency) {
-            self.0
-                .lock()
-                .unwrap()
-                .push(Sent::Latency(latency.p50_ms, latency.p95_ms));
+            self.0.lock().unwrap().push(Sent::Latency(latency));
+        }
+
+        fn translation(&mut self, translation: Translation) {
+            self.0.lock().unwrap().push(Sent::Translation(translation));
+        }
+        fn translation_stopped(&mut self) {
+            self.0.lock().unwrap().push(Sent::TranslationStopped);
         }
 
         fn recognition_failed(&mut self) {
@@ -768,6 +940,10 @@ mod tests {
         calls: Receiver<Call>,
         replies: Sender<Reply>,
         recognizer_calls: Arc<AtomicUsize>,
+        translation_calls: Receiver<String>,
+        translation_replies: Sender<TranslationReply>,
+        translator_count: Arc<AtomicUsize>,
+        translation_finished: Receiver<()>,
         clock: Arc<TestClock>,
     }
 
@@ -778,6 +954,10 @@ mod tests {
             let (call_sender, calls) = channel();
             let (replies, reply_receiver) = channel();
             let recognizer_calls = Arc::new(AtomicUsize::new(0));
+            let (translation_sender, translation_calls) = channel();
+            let (translation_replies, translation_receiver) = channel();
+            let translator_count = Arc::new(AtomicUsize::new(0));
+            let (finished_sender, translation_finished) = channel();
             let engines = Engines::new(
                 Box::new(LevelVad {
                     provider: Provider::local("level-vad"),
@@ -790,6 +970,13 @@ mod tests {
                     replies: reply_receiver,
                     count: Arc::clone(&recognizer_calls),
                 }),
+                Box::new(HeldTranslator {
+                    provider: Provider::local("held-translator"),
+                    calls: translation_sender,
+                    replies: translation_receiver,
+                    count: Arc::clone(&translator_count),
+                    finished: finished_sender,
+                }),
                 Arc::new(RwLock::new(PrivacyPolicy::local_only())),
             )
             .unwrap();
@@ -800,6 +987,10 @@ mod tests {
                 calls,
                 replies,
                 recognizer_calls,
+                translation_calls,
+                translation_replies,
+                translator_count,
+                translation_finished,
                 clock: Arc::new(TestClock::default()),
             }
         }
@@ -826,6 +1017,22 @@ mod tests {
 
         fn answer(&self, reply: Reply) {
             self.replies.send(reply).unwrap();
+        }
+
+        fn next_translation(&self) -> String {
+            self.translation_calls
+                .recv_timeout(WAIT)
+                .expect("translator was not called")
+        }
+
+        fn answer_translation(&self, reply: TranslationReply) {
+            self.translation_replies.send(reply).unwrap();
+        }
+
+        fn wait_translation_finished(&self) {
+            self.translation_finished
+                .recv_timeout(WAIT)
+                .expect("translator call did not return");
         }
 
         /// The next call is for the utterance `level`; answer it.
@@ -1058,6 +1265,7 @@ mod tests {
         let result = Engines::new(
             Box::new(Mock::new(true)),
             Box::new(remote_recognizer),
+            Box::new(Mock::new(String::new())),
             Arc::clone(&policy),
         );
         assert!(matches!(result, Err(EngineError::Denied { .. })));
@@ -1066,9 +1274,512 @@ mod tests {
         let result = Engines::new(
             Box::new(remote_detector),
             Box::new(Mock::new(text())),
+            Box::new(Mock::new(String::new())),
             policy,
         );
         assert!(matches!(result, Err(EngineError::Denied { .. })));
+    }
+
+    fn translation_events(sink: &Recorder) -> Vec<Translation> {
+        sink.all()
+            .into_iter()
+            .filter_map(|event| match event {
+                Sent::Translation(value) => Some(value),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn recognize(rig: &Rig, feed: &Feed, level: f32, text: &'static str) {
+        feed.push(&utterance(level, 10));
+        assert_eq!(rig.next_call().level, level);
+        rig.answer(Reply::Text(text));
+    }
+
+    fn until_captions(sink: &Recorder, count: usize) {
+        until("captions arrive", || sink.captions().len() >= count);
+    }
+
+    #[test]
+    fn caption_is_sent_before_its_translation() {
+        let rig = Rig::new();
+        let (chain, feed, sink) = rig.session();
+        recognize(&rig, &feed, 1.0, "source one");
+        assert_eq!(rig.next_translation(), "Vi->En:source one");
+        until_captions(&sink, 1);
+        assert!(!sink.all().iter().any(|e| matches!(e, Sent::Translation(_))));
+        rig.answer_translation(TranslationReply::Ok("english"));
+        until("translation arrives", || {
+            !translation_events(&sink).is_empty()
+        });
+        let events = sink.all();
+        let caption_at = events
+            .iter()
+            .position(|e| matches!(e, Sent::Caption(_)))
+            .unwrap();
+        let translation_at = events
+            .iter()
+            .position(|e| matches!(e, Sent::Translation(_)))
+            .unwrap();
+        assert!(caption_at < translation_at);
+        let caption = sink.captions()[0].clone();
+        assert_eq!(
+            translation_events(&sink),
+            [Translation {
+                line_id: caption.line_id,
+                source_text: caption.text,
+                source_delay_ms: caption.delay_ms,
+                outcome: TranslationOutcome::Done {
+                    text: "english".into(),
+                    delay_ms: caption.delay_ms
+                }
+            }]
+        );
+        chain.stop();
+    }
+
+    #[test]
+    fn translation_delay_counts_from_the_end_report() {
+        let rig = Rig::new();
+        let (chain, feed, sink) = rig.session();
+        feed.push(&utterance(1.0, 10));
+        assert_eq!(rig.next_call().level, 1.0);
+        rig.clock.set(300);
+        rig.answer(Reply::Text("first"));
+        assert_eq!(rig.next_translation(), "Vi->En:first");
+        assert_eq!(sink.captions()[0].delay_ms, 300);
+        feed.push(&utterance(2.0, 10));
+        assert_eq!(rig.next_call().level, 2.0);
+        rig.answer(Reply::Text("second"));
+        until_captions(&sink, 2);
+        rig.clock.set(800);
+        rig.answer_translation(TranslationReply::Ok("one"));
+        until("first translation", || translation_events(&sink).len() == 1);
+        let first = translation_events(&sink)[0].clone();
+        assert_eq!(first.source_delay_ms, 300);
+        assert_eq!(
+            first.outcome,
+            TranslationOutcome::Done {
+                text: "one".into(),
+                delay_ms: 800
+            }
+        );
+        assert_eq!(rig.next_translation(), "Vi->En:second");
+        rig.clock.set(1300);
+        rig.answer_translation(TranslationReply::Ok("two"));
+        until("second translation", || {
+            translation_events(&sink).len() == 2
+        });
+        assert_eq!(translation_events(&sink)[1].source_delay_ms, 0);
+        assert_eq!(
+            translation_events(&sink)[1].outcome,
+            TranslationOutcome::Done {
+                text: "two".into(),
+                delay_ms: 1000
+            }
+        );
+        chain.stop();
+    }
+
+    #[test]
+    fn latency_reports_both_percentiles() {
+        let rig = Rig::new();
+        let (chain, feed, sink) = rig.session();
+        rig.clock.set(0);
+        feed.push(&utterance(1.0, 10));
+        assert_eq!(rig.next_call().level, 1.0);
+        rig.clock.set(10);
+        rig.answer(Reply::Text("first"));
+        assert_eq!(rig.next_translation(), "Vi->En:first");
+        rig.clock.set(30);
+        rig.answer_translation(TranslationReply::Ok("en1"));
+        rig.wait_translation_finished();
+        until("first translation", || translation_events(&sink).len() == 1);
+
+        rig.clock.set(30);
+        feed.push(&utterance(2.0, 10));
+        assert_eq!(rig.next_call().level, 2.0);
+        rig.clock.set(50);
+        rig.answer(Reply::Text("second"));
+        assert_eq!(rig.next_translation(), "Vi->En:second");
+        rig.clock.set(70);
+        rig.answer_translation(TranslationReply::Err);
+        rig.wait_translation_finished();
+        assert_eq!(rig.next_translation(), "Vi->En:second");
+        rig.answer_translation(TranslationReply::Err);
+        rig.wait_translation_finished();
+        until("failed second result", || {
+            translation_events(&sink).len() == 2
+        });
+
+        rig.clock.set(70);
+        feed.push(&utterance(3.0, 10));
+        assert_eq!(rig.next_call().level, 3.0);
+        rig.clock.set(100);
+        rig.answer(Reply::Text("third"));
+        assert_eq!(rig.next_translation(), "Vi->En:third");
+        rig.clock.set(160);
+        rig.answer_translation(TranslationReply::Ok("en3"));
+        rig.wait_translation_finished();
+        until("third translation", || translation_events(&sink).len() == 3);
+
+        let latencies: Vec<Latency> = sink
+            .all()
+            .into_iter()
+            .filter_map(|e| match e {
+                Sent::Latency(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            latencies,
+            [
+                Latency {
+                    source: Percentiles {
+                        p50_ms: 10,
+                        p95_ms: 10
+                    },
+                    target: None
+                },
+                Latency {
+                    source: Percentiles {
+                        p50_ms: 10,
+                        p95_ms: 10
+                    },
+                    target: Some(Percentiles {
+                        p50_ms: 30,
+                        p95_ms: 30
+                    })
+                },
+                Latency {
+                    source: Percentiles {
+                        p50_ms: 10,
+                        p95_ms: 20
+                    },
+                    target: Some(Percentiles {
+                        p50_ms: 30,
+                        p95_ms: 30
+                    })
+                },
+                Latency {
+                    source: Percentiles {
+                        p50_ms: 20,
+                        p95_ms: 30
+                    },
+                    target: Some(Percentiles {
+                        p50_ms: 30,
+                        p95_ms: 30
+                    })
+                },
+                Latency {
+                    source: Percentiles {
+                        p50_ms: 20,
+                        p95_ms: 30
+                    },
+                    target: Some(Percentiles {
+                        p50_ms: 30,
+                        p95_ms: 90
+                    })
+                },
+            ]
+        );
+        chain.stop();
+    }
+
+    #[test]
+    fn forced_cut_is_translated_with_delays_from_the_cut() {
+        let rig = Rig::new();
+        let (chain, feed, sink) = rig.session();
+        feed.push(&vec![
+            1.0;
+            crate::utterance::CUT_SPAN_SAMPLES + 2 * FRAME_SAMPLES
+        ]);
+        assert_eq!(rig.next_call().samples, crate::utterance::CUT_SPAN_SAMPLES);
+        rig.clock.set(50);
+        rig.answer(Reply::Text("cut source"));
+        assert_eq!(rig.next_translation(), "Vi->En:cut source");
+        rig.clock.set(120);
+        rig.answer_translation(TranslationReply::Ok("cut english"));
+        until("forced cut translation", || {
+            !translation_events(&sink).is_empty()
+        });
+        let caption = &sink.captions()[0];
+        assert_eq!(
+            translation_events(&sink)[0],
+            Translation {
+                line_id: caption.line_id,
+                source_text: "cut source".into(),
+                source_delay_ms: 50,
+                outcome: TranslationOutcome::Done {
+                    text: "cut english".into(),
+                    delay_ms: 120
+                }
+            }
+        );
+        chain.stop();
+    }
+
+    #[test]
+    fn failed_translation_is_retried_once() {
+        let rig = Rig::new();
+        let (chain, feed, sink) = rig.session();
+        recognize(&rig, &feed, 1.0, "one");
+        assert_eq!(rig.next_translation(), "Vi->En:one");
+        rig.answer_translation(TranslationReply::Err);
+        assert_eq!(rig.next_translation(), "Vi->En:one");
+        rig.answer_translation(TranslationReply::Err);
+        until("failed line", || translation_events(&sink).len() == 1);
+        assert_eq!(
+            translation_events(&sink)[0].outcome,
+            TranslationOutcome::Failed
+        );
+        recognize(&rig, &feed, 2.0, "two");
+        assert_eq!(rig.next_translation(), "Vi->En:two");
+        rig.answer_translation(TranslationReply::Err);
+        assert_eq!(rig.next_translation(), "Vi->En:two");
+        rig.answer_translation(TranslationReply::Ok("two-en"));
+        until("second result", || translation_events(&sink).len() == 2);
+        recognize(&rig, &feed, 3.0, "three");
+        assert_eq!(rig.next_translation(), "Vi->En:three");
+        rig.answer_translation(TranslationReply::Ok("three-en"));
+        until("third result", || translation_events(&sink).len() == 3);
+        assert_eq!(rig.translator_count.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            translation_events(&sink)
+                .iter()
+                .map(|v| &v.outcome)
+                .collect::<Vec<_>>(),
+            [
+                &TranslationOutcome::Failed,
+                &TranslationOutcome::Done {
+                    text: "two-en".into(),
+                    delay_ms: 0
+                },
+                &TranslationOutcome::Done {
+                    text: "three-en".into(),
+                    delay_ms: 0
+                }
+            ]
+        );
+        chain.stop();
+    }
+
+    #[test]
+    fn translator_panic_reports_stopped_once() {
+        let rig = Rig::new();
+        let (chain, feed, sink) = rig.session();
+        recognize(&rig, &feed, 1.0, "one");
+        assert_eq!(rig.next_translation(), "Vi->En:one");
+        rig.answer_translation(TranslationReply::Panic);
+        recognize(&rig, &feed, 2.0, "two");
+        until_captions(&sink, 2);
+        until("failed translation", || {
+            translation_events(&sink).len() == 2
+        });
+        let events = sink.all();
+        let stopped = events
+            .iter()
+            .position(|e| *e == Sent::TranslationStopped)
+            .unwrap();
+        let first_line = sink.captions()[0].line_id;
+        let failed = events.iter().position(|e| matches!(e, Sent::Translation(Translation { line_id, outcome: TranslationOutcome::Failed, .. }) if *line_id == first_line)).unwrap();
+        assert!(stopped < failed);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| **e == Sent::TranslationStopped)
+                .count(),
+            1
+        );
+        assert!(!events.iter().any(|e| matches!(e, Sent::Ended(_))));
+        assert_eq!(
+            translation_events(&sink)
+                .iter()
+                .map(|t| t.line_id)
+                .collect::<Vec<_>>(),
+            sink.captions()
+                .iter()
+                .map(|c| c.line_id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            translation_events(&sink)
+                .iter()
+                .map(|t| &t.outcome)
+                .collect::<Vec<_>>(),
+            [&TranslationOutcome::Failed, &TranslationOutcome::Failed]
+        );
+        assert_eq!(rig.translator_count.load(Ordering::SeqCst), 1);
+        assert!(rig.engines.is_broken());
+        chain.stop();
+        let (next, next_feed, next_sink) = rig.session();
+        recognize(&rig, &next_feed, 3.0, "three");
+        until("next session failed result", || {
+            translation_events(&next_sink).len() == 1
+        });
+        assert_eq!(
+            translation_events(&next_sink)[0].outcome,
+            TranslationOutcome::Failed
+        );
+        assert_eq!(rig.translator_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            next_sink
+                .all()
+                .iter()
+                .filter(|e| **e == Sent::TranslationStopped)
+                .count(),
+            1
+        );
+        assert_eq!(next_sink.captions().len(), 1);
+        next.stop();
+    }
+
+    #[test]
+    fn empty_translation_reports_empty() {
+        let rig = Rig::new();
+        let (chain, feed, sink) = rig.session();
+        recognize(&rig, &feed, 1.0, "one");
+        assert_eq!(rig.next_translation(), "Vi->En:one");
+        rig.answer_translation(TranslationReply::Ok("   "));
+        until("empty result", || !translation_events(&sink).is_empty());
+        assert_eq!(
+            translation_events(&sink)[0].outcome,
+            TranslationOutcome::Empty
+        );
+        assert_eq!(
+            sink.all()
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Sent::Latency(Latency {
+                        target: Some(_),
+                        ..
+                    })
+                ))
+                .count(),
+            0
+        );
+        chain.stop();
+    }
+
+    #[test]
+    fn stop_drops_waiting_translations() {
+        let rig = Rig::new();
+        let (chain, feed, sink) = rig.session();
+        recognize(&rig, &feed, 1.0, "one");
+        assert_eq!(rig.next_translation(), "Vi->En:one");
+        recognize(&rig, &feed, 2.0, "two");
+        recognize(&rig, &feed, 3.0, "three");
+        until_captions(&sink, 3);
+        let chain = Arc::new(chain);
+        let (done, stopped) = channel();
+        let stopper = Arc::clone(&chain);
+        thread::spawn(move || {
+            stopper.stop();
+            let _ = done.send(());
+        });
+        assert!(
+            stopped.recv_timeout(WAIT).is_ok(),
+            "stop waited for held translator"
+        );
+        let events_at_stop = sink.all();
+        rig.answer_translation(TranslationReply::Ok("one-en"));
+        rig.wait_translation_finished();
+        assert_eq!(rig.translator_count.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.all(), events_at_stop, "a sink event followed stop");
+    }
+
+    #[test]
+    fn a_chain_that_ends_by_itself_drops_waiting_translations() {
+        let rig = Rig::new();
+        let (chain, feed, sink) = rig.session();
+        recognize(&rig, &feed, 1.0, "one");
+        assert_eq!(rig.next_translation(), "Vi->En:one");
+        recognize(&rig, &feed, 2.0, "two");
+        recognize(&rig, &feed, 3.0, "three");
+        until_captions(&sink, 3);
+        feed.fail();
+        rig.clock.set(CAPTURE_CHECK_MS);
+        until("source-lost end", || {
+            sink.all().contains(&Sent::Ended(ChainEnd::SourceLost))
+        });
+        let events_at_end = sink.all();
+        rig.answer_translation(TranslationReply::Ok("one-en"));
+        rig.wait_translation_finished();
+        assert_eq!(rig.translator_count.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.all(), events_at_end, "a sink event followed self-end");
+        drop(chain);
+    }
+
+    #[test]
+    fn held_translator_keeps_captions_and_order() {
+        let rig = Rig::new();
+        let (chain, feed, sink) = rig.session();
+        recognize(&rig, &feed, 1.0, "one");
+        assert_eq!(rig.next_translation(), "Vi->En:one");
+        recognize(&rig, &feed, 2.0, "two");
+        recognize(&rig, &feed, 3.0, "three");
+        until_captions(&sink, 3);
+        assert!(!sink.all().iter().any(|e| matches!(e, Sent::Translation(_))));
+        let captions = sink.captions();
+        for (n, text) in [(1, "one-en"), (2, "two-en"), (3, "three-en")] {
+            rig.answer_translation(TranslationReply::Ok(text));
+            until("translation in sequence", || {
+                translation_events(&sink).len() == n
+            });
+            if n < 3 {
+                assert_eq!(
+                    rig.next_translation(),
+                    format!("Vi->En:{}", ["one", "two", "three"][n])
+                );
+            }
+        }
+        let results = translation_events(&sink);
+        assert_eq!(
+            results.iter().map(|t| t.line_id).collect::<Vec<_>>(),
+            captions.iter().map(|c| c.line_id).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            results
+                .iter()
+                .map(|t| t.source_text.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two", "three"]
+        );
+        assert_eq!(rig.translator_count.load(Ordering::SeqCst), 3);
+        chain.stop();
+    }
+
+    #[test]
+    fn translator_call_does_not_hold_the_policy_lock() {
+        let rig = Rig::new();
+        let (chain, feed, _sink) = rig.session();
+        recognize(&rig, &feed, 1.0, "one");
+        assert_eq!(rig.next_translation(), "Vi->En:one");
+        assert!(
+            rig.engines.policy.try_write().is_ok(),
+            "privacy policy lock is held during engine call"
+        );
+        rig.answer_translation(TranslationReply::Ok("one-en"));
+        chain.stop();
+    }
+
+    #[test]
+    fn engines_refuse_a_remote_translator() {
+        use crate::mock::Mock;
+        let result = Engines::new(
+            Box::new(Mock::new(true)),
+            Box::new(Mock::new(Recognition {
+                text: "source".into(),
+                detected: Language::Vi,
+            })),
+            Box::new(Mock::new(String::new()).remote("remote-translator")),
+            Arc::new(RwLock::new(PrivacyPolicy::local_only())),
+        );
+        assert!(
+            matches!(result, Err(EngineError::Denied { .. })),
+            "remote translator entered the chain"
+        );
     }
 
     #[test]
@@ -1126,6 +1837,9 @@ mod tests {
         }
 
         fn latency(&mut self, _latency: Latency) {}
+
+        fn translation(&mut self, _translation: Translation) {}
+        fn translation_stopped(&mut self) {}
 
         fn recognition_failed(&mut self) {}
 

@@ -12,8 +12,8 @@ use crate::session::machine::Machine;
 use crate::session::model_check::ModelCheck;
 use crate::session::policy::SharedPolicy;
 
-/// The pack that holds the files of both engines.
-const SPEECH_PACK: &str = "asr";
+/// The packs containing the speech-recognition and translation engines.
+const SPEECH_PACKS: [&str; 2] = ["asr", "translation"];
 
 /// Why a load gave no engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,12 +101,19 @@ impl EngineCache {
 
 /// Check the files, load the engines and let the privacy policy admit them.
 fn load_checked(models: &ModelCheck, machine: &dyn Machine, policy: &SharedPolicy) -> Loaded {
-    if models.check_again(SPEECH_PACK) != PackCheck::Ok {
-        return Err(LoadError::FileFailed);
+    for pack in SPEECH_PACKS {
+        if models.check_again(pack) != PackCheck::Ok {
+            return Err(LoadError::FileFailed);
+        }
     }
     let folder = models.folder().ok_or(LoadError::FileFailed)?;
     let loaded = machine.engines(folder).map_err(|_| LoadError::Failed)?;
-    Engines::new(loaded.vad, loaded.recognizer, Arc::clone(policy))
-        .map(Arc::new)
-        .map_err(|_| LoadError::Failed)
+    Engines::new(
+        loaded.vad,
+        loaded.recognizer,
+        loaded.translator,
+        Arc::clone(policy),
+    )
+    .map(Arc::new)
+    .map_err(|_| LoadError::Failed)
 }

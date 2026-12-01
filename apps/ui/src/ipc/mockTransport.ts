@@ -261,9 +261,20 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
         isFinal: false,
         source: source.slice(0, 12),
         target: "",
+        targetStatus: "pending",
+        targetDelayMs: null,
         delayMs: 320,
       },
-      { lineId: `line_${direction}_1`, direction, isFinal: true, source, target, delayMs: 480 },
+      {
+        lineId: `line_${direction}_1`,
+        direction,
+        isFinal: true,
+        source,
+        target,
+        targetStatus: "done",
+        targetDelayMs: 1200,
+        delayMs: 480,
+      },
     ];
   }
 
@@ -285,7 +296,7 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
       queueMicrotask(() => {
         emit("meeting://status", { state: "starting" });
         emit("meeting://status", { state: "running" });
-        emit("meeting://latency", { p50Ms: 420, p95Ms: 780 });
+        emit("meeting://latency", { p50Ms: 420, p95Ms: 780, target: null });
       });
       setTimeout(() => {
         if (runningMeetingId !== meetingId) return;
