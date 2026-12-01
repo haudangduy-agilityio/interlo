@@ -176,7 +176,10 @@ rmdir "$TXT_DIR/ok" "$TXT_DIR/image" "$TXT_DIR/binary" "$TXT_DIR"
 # with stand-ins for every command that would start an app, signal a process or change the
 # clipboard. Nothing here starts the app, reads the real home folder or signals another process.
 SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/app-check.sh"
-CASES="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/app-check-launchXXXXXX")" && pwd -P)"
+# Two steps: in bash 3.2 `cd ""` succeeds, so a failed mktemp inside `cd "$(...)"` would make
+# the current folder the cases folder, which the end of this test removes.
+CASES_MADE="$(mktemp -d "${TMPDIR:-/tmp}/app-check-launchXXXXXX")"
+CASES="$(cd "${CASES_MADE:?}" && pwd -P)"
 CASE=""
 cat >"$CASES/stand-ins.sh" <<'EOF'
 OUT="$CASE/out"; EVID="$CASE/evidence"; SHOTS="$CASE/shots"; ROOT="$CASE/checkout"
@@ -206,6 +209,14 @@ app_pids() {
   [ -f "$CASE/alive" ] || return 0
   n="$(cat "$CASE/alive")"
   [ "$n" -gt 0 ] || return 0
+  if [ -f "$CASE/db-after" ]; then
+    echo "$(($(cat "$CASE/db-after") - 1))" >"$CASE/db-after"
+    if [ "$(cat "$CASE/db-after")" -le 0 ]; then
+      rm "$CASE/db-after"
+      mkdir -p "$(tail -1 "$CASE/homes")/Library/Application Support/Interlo"
+      printf 'db' >"$(tail -1 "$CASE/homes")/Library/Application Support/Interlo/interlo.db"
+    fi
+  fi
   echo $((n - 1)) >"$CASE/alive"
   echo 4242
 }
@@ -231,12 +242,13 @@ new_case() { # name
   mkdir -p "$CASE/out" "$CASE/evidence" "$CASE/tmp" "$CASE/real home" "$CASE/checkout"
 }
 
-# Runs the commands in a new shell; INT and HUP are reset first, so that the traps can be set
+echo "the launch cases run with bash $BASH_VERSION"
+# Runs the commands in a new shell of the same bash; INT and HUP are reset first, so that the traps can be set
 # even when the gate itself runs with them ignored. Prints the exit status.
 case_status() { # commands
   local rc=0
   CASE="$CASE" perl -e '$SIG{INT} = "DEFAULT"; $SIG{HUP} = "DEFAULT"; exec @ARGV' \
-    bash -c 'set -euo pipefail; source "$1"; source "$2"; eval "$3"' case "$SCRIPT" "$CASES/stand-ins.sh" "$1" \
+    "$BASH" -c 'set -euo pipefail; source "$1"; source "$2"; eval "$3"' case "$SCRIPT" "$CASES/stand-ins.sh" "$1" \
     >"$CASE/log" 2>&1 || rc=$?
   echo "$rc"
 }
@@ -283,6 +295,13 @@ for protected in Desktop Documents Downloads; do
   expect_equal "the app was not launched ($protected)" no "$(opened)"
 done
 
+new_case no-marker
+mkdir "$CASE/out/launch.home"
+expect_equal "no launch when the marker cannot be written" 1 "$(case_status 'pid="$(launch_app)" || exit 1')"
+expect_flagged "the cause is named (marker)" "$(case_file log)" 'launch.home'
+expect_equal "the app was not launched (marker)" no "$(opened)"
+expect_equal "no temporary home stays after a marker failure" 0 "$(homes_left)"
+
 # AC-04: the app does not start.
 new_case open-fails
 expect_equal "a failed launch command fails" 1 "$(FAKE_OPEN_RC=1 case_status 'pid="$(launch_app)"')"
@@ -291,6 +310,14 @@ new_case no-process
 expect_equal "no process fails" 1 "$(FAKE_ALIVE=0 case_status 'sleep() { :; }; pid="$(launch_app)"')"
 expect_equal "no temporary home without a process" 0 "$(homes_left)"
 expect_flagged "the missing process is named" "$(case_file log)" 'did not start'
+
+# AC-05: the database appears after the check began to wait; the limit is 10 s.
+expect_equal "the database limit is 10 s" 10000 "$DB_DEADLINE_MS"
+new_case db-late
+echo 4 >"$CASE/db-after"
+expect_equal "a database that appears later is accepted" 0 "$(FAKE_DB=0 case_status 'DB_DEADLINE_MS=5000; pid="$(launch_app)"; echo "pid=$pid" >"$CASE/pid"')"
+expect_equal "the pid is returned after the wait" "pid=4242" "$(case_file pid)"
+expect_equal "the database appeared during the wait" no "$([ -f "$CASE/db-after" ] && echo yes || echo no)"
 
 # AC-06: no database under the temporary home.
 new_case no-db
@@ -342,7 +369,15 @@ expect_equal "the left-over folder is removed" no "$([ -d "$CASE/tmp/interlo-app
 expect_equal "a folder that the marker does not name stays" yes "$([ -d "$CASE/tmp/interlo-app-check-home.other" ] && echo yes || echo no)"
 new_case gone-marker
 echo "/nowhere/interlo-app-check-home.gone" >"$CASE/out/launch.home"
-expect_equal "a marker of a missing folder is cleared" 0 "$(case_status 'pid="$(launch_app)"')"
+expect_equal "a marker of a missing folder is no failure" 0 "$(case_status 'stop_app')"
+expect_equal "a marker of a missing folder is cleared" no "$([ -e "$CASE/out/launch.home" ] && echo yes || echo no)"
+new_case unreadable-marker
+mkdir -p "$CASE/tmp/interlo-app-check-home.kept"
+echo "$CASE/tmp/interlo-app-check-home.kept" >"$CASE/out/launch.home"
+chmod 000 "$CASE/out/launch.home"
+# Under "||", as the callers do it: set -e is off there.
+expect_equal "a marker that cannot be read is a failure" 1 "$(case_status 'stop_app || exit 1')"
+expect_equal "the unreadable marker stays" yes "$([ -e "$CASE/out/launch.home" ] && echo yes || echo no)"
 
 # AC-13: only a folder of the check is removed.
 for foreign in elsewhere link nested other-name; do

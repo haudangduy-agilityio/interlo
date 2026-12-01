@@ -44,10 +44,12 @@ section in one terminal window.
 1. Build and sign the bundle: `scripts/app-check.sh bundle`. Quit a running Interlo.
 2. Note the metadata of your database paths and make the temporary home. No file is opened.
 
+   For a link, the first line of a path names the link and its target, the second line
+   what the target holds.
+
    ```bash
-   real_database() { find "$HOME/Library/Application Support/Interlo" -maxdepth 1 \( -name Interlo -o -name 'interlo.db*' \) -exec stat -f '%N %z %Fm %Fc' {} + 2>&1; }
-   APP_HOME="$(mktemp -d)"
-   real_database >"$APP_HOME.before"
+   real_database() { for item in "" /interlo.db /interlo.db-wal /interlo.db-shm /interlo.db-journal; do file="$HOME/Library/Application Support/Interlo$item"; stat -f '%N %HT %z %Fm %Fc %Y' "$file" 2>&1; stat -L -f '%N %HT %z %Fm %Fc' "$file" 2>&1; done; }
+   APP_CHECK="$(mktemp -d)" && mkdir "$APP_CHECK/home" && real_database >"$APP_CHECK/before"
    ```
 
 3. Reset the permission: `tccutil reset Microphone app.interlo.desktop`.
@@ -55,7 +57,7 @@ section in one terminal window.
    Don't Allow).
 
    ```bash
-   open -n --env HOME="${APP_HOME:?}" target/release/bundle/macos/Interlo.app
+   open -n --env HOME="${APP_CHECK:?}/home" target/release/bundle/macos/Interlo.app
    ```
 
 5. Leave the Setup screen and open it again: this runs a new `check_setup`. The call made
@@ -67,9 +69,9 @@ section in one terminal window.
    remove the temporary files.
 
    ```bash
-   ls -l "$APP_HOME/Library/Application Support/Interlo/interlo.db"
-   real_database | diff "$APP_HOME.before" -
-   rm -rf "${APP_HOME:?}" "$APP_HOME.before"
+   ls -l "${APP_CHECK:?}/home/Library/Application Support/Interlo/interlo.db"
+   real_database | diff "${APP_CHECK:?}/before" -
+   rm -rf "${APP_CHECK:?}"
    ```
 
 ## Developer build with local models

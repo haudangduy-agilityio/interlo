@@ -325,7 +325,11 @@ new_launch_home() {
     esac
   done
   home="$(mktemp -d "$root/${HOME_PREFIX}XXXXXX")" || fail "no temporary home: mktemp could not make a folder under $root"
-  printf '%s\n' "$home" >"$OUT/launch.home"
+  # Checked by hand: this function runs under "||", where "set -e" is off.
+  printf '%s\n' "$home" >"$OUT/launch.home" || {
+    rmdir "$home" || true
+    fail "no temporary home: its path cannot be recorded in $OUT/launch.home"
+  }
   echo "$home"
 }
 
@@ -334,7 +338,10 @@ new_launch_home() {
 discard_launch_home() {
   local marker="$OUT/launch.home" home what
   [ -f "$marker" ] || return 0
-  home="$(cat "$marker")"
+  home="$(cat "$marker")" || {
+    echo "FAIL: $marker cannot be read: no temporary home is removed" >&2
+    return 1
+  }
   if [ -e "$home" ] || [ -L "$home" ]; then
     if [ -L "$home" ] || [ "$(dirname "$home")" != "$(temp_root)" ] || [[ "${home##*/}" != "$HOME_PREFIX"* ]]; then
       echo "FAIL: $marker names $home, which this check did not make: nothing is removed; remove that folder and the marker by hand" >&2
