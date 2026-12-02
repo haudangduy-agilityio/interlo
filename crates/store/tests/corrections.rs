@@ -482,17 +482,28 @@ fn no_text_in_logs() {
         let refused = CorrectionText::from_user_input(&raw).unwrap_err();
         captured.push(format!("{refused} {refused:?}"));
     }
-    // the module has no print, log or trace statement at all
-    let source = include_str!("../src/corrections.rs");
-    for call in [
-        "println!",
-        "eprintln!",
-        "print!",
-        "dbg!",
-        "log::",
-        "tracing::",
+    // the store module and the command module have no print, log or trace
+    // statement at all
+    for (name, source) in [
+        (
+            "store corrections.rs",
+            include_str!("../src/corrections.rs"),
+        ),
+        (
+            "command corrections.rs",
+            include_str!("../../../apps/desktop/src-tauri/src/commands/corrections.rs"),
+        ),
     ] {
-        assert!(!source.contains(call), "corrections.rs holds {call}");
+        for call in [
+            "println!",
+            "eprintln!",
+            "print!",
+            "dbg!",
+            "log::",
+            "tracing::",
+        ] {
+            assert!(!source.contains(call), "{name} holds {call}");
+        }
     }
 
     for line in captured {
