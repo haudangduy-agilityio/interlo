@@ -63,7 +63,13 @@ The guard tests use a fake transport (`NetworkOff` counts attempts; feature `tes
 scripts/network-off.sh cargo test -p meeting-core --offline --features test-support egress
 ```
 
-The script runs a canary first: it must fail inside the sandbox and succeed outside it. A canary that reaches the network inside the sandbox, one that fails outside it too (an offline Mac), or a sandbox that cannot run a command, is NOT RUN (exit 2), never a pass. M1-08 and M4-03 reuse it. It needs a Mac with `sandbox-exec` and is not part of `scripts/check.sh`.
+Any network attempt inside the script kills the process that makes it with SIGKILL, even when the program would ignore a refused connection; a command run directly through the script exits 137, and a test runner such as `cargo test` reports the dead test process as a failure. A parent that ignores the death of its child (a shell with `|| true`) can still hide it, so the proof holds for commands that report a child's death, like the two commands here. The proof for the outgoing chain is the real-model chain test run through the script. It must exit 0 with `5 passed; 0 failed; 0 ignored` and no `SKIP real-model test` line. A `SKIP` line is not evidence.
+
+```bash
+INTERLO_MODELS_DIR="$MODELS_DIR" scripts/network-off.sh cargo test --offline -p engine-host --test chain_real_model -- --nocapture
+```
+
+The script runs a canary first: it must fail (or be killed) inside the sandbox and succeed outside it. A canary that reaches the network inside the sandbox, one that fails outside it too (an offline Mac), or a sandbox that cannot run a command, is NOT RUN (exit 2), never a pass. M1-08 and M4-03 reuse it. It needs a Mac with `sandbox-exec`. The script itself is not a step of `scripts/check.sh`, but its self-test (`scripts/network-off.test.sh`, step "network-off self-test") is part of `scripts/check.sh quick`.
 
 ## Updater and driver installer tests
 
