@@ -11,6 +11,10 @@
 //! `UPDATE`, an `INSERT OR REPLACE` over it, a change of a line id and a raw
 //! `DELETE` of it. Journal rows have the same protection. The only delete that
 //! may remove a final line or a journal row is `Store::delete_meeting`.
+//!
+//! A caption correction is a row in the append-only `utterance_corrections`
+//! table beside the saved line; `Store::effective_transcript` reads the newest
+//! correction of each line over the saved text.
 
 use meeting_core::protocol::{Language, SegmentStatus};
 use rusqlite::config::DbConfig;
@@ -22,10 +26,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+mod corrections;
 mod files;
 mod journal;
 mod schema;
 
+pub use corrections::{
+    Correction, CorrectionText, CorrectionTextError, EffectiveLine, MAX_CORRECTION_CHARS,
+};
 pub use journal::{AppendOutcome, Journal, JournalError};
 pub use schema::SCHEMA_VERSION;
 use schema::{Found, Migration, MIGRATIONS};
@@ -52,6 +60,10 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("time {0} ms does not fit a database integer")]
     TimeOutOfRange(u64),
+    #[error("a correction needs a final line of the same meeting")]
+    CorrectionTarget,
+    #[error("the line has no correction to revert")]
+    NothingToRevert,
 }
 
 /// One stored transcript line.
@@ -1682,8 +1694,8 @@ mod tests {
         let second = Store::open(dir.db()).unwrap();
 
         assert_eq!(rows(&second), before);
-        assert_eq!(second.schema_version().unwrap(), 1);
-        assert_eq!(records(second.conn()).len(), 1);
+        assert_eq!(second.schema_version().unwrap(), 2);
+        assert_eq!(records(second.conn()).len(), 2);
         assert_eq!(schema_of(second.conn()), objects);
     }
 

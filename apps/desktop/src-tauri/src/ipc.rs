@@ -246,6 +246,36 @@ pub struct CancelModelDownloadArgs {
     pub id: String,
 }
 
+/// The wire shape of the arguments of `correct_line`. The command takes each
+/// value as JSON and checks it by hand (see `commands/corrections.rs`), so this
+/// type fixes the names and the contract test reads the fixture through it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CorrectLineArgs {
+    pub meeting_id: String,
+    pub line_id: String,
+    /// The fixed text of what the speaker said. Checked by `store::CorrectionText`.
+    pub text: String,
+}
+
+/// A debug print never holds the text.
+impl std::fmt::Debug for CorrectLineArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CorrectLineArgs")
+            .field("meeting_id", &self.meeting_id)
+            .field("line_id", &self.line_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The wire shape of the arguments of `revert_line_correction`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RevertLineCorrectionArgs {
+    pub meeting_id: String,
+    pub line_id: String,
+}
+
 // ---- models ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,6 +393,27 @@ pub struct Note {
     pub text: String,
     pub tag: Option<String>,
     pub created_at_ms: u64,
+}
+
+// ---- caption corrections ----
+
+/// The result of `correct_line`: the fixed text as it was kept (trimmed).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrectedLine {
+    pub line_id: String,
+    pub text: String,
+    pub created_at_ms: u64,
+}
+
+/// A debug print never holds the text.
+impl std::fmt::Debug for CorrectedLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CorrectedLine")
+            .field("line_id", &self.line_id)
+            .field("created_at_ms", &self.created_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
