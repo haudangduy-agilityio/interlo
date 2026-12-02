@@ -68,3 +68,44 @@ for (const width of [900, 760, 480, 360]) {
     ).toBeVisible();
   });
 }
+
+// TASK-272 AC-11 (D8): the Setup cards sit in two columns above 980 px and in one column at
+// 980 px and below. The wireframe breakpoint is `max-width: 980px`.
+async function openSetup(page: import("@playwright/test").Page, width: number) {
+  await page.setViewportSize({ width, height: 800 });
+  await page.goto("/");
+  await page
+    .getByRole("navigation", { name: "Main" })
+    .getByRole("button", { name: "Setup" })
+    .click();
+  await expect(page.getByRole("heading", { name: "Set up Interlo", level: 1 })).toBeVisible();
+  await expect(page.getByText(/of 8 ready/)).toBeVisible();
+}
+
+for (const { width, columns } of [
+  { width: 1200, columns: 2 },
+  { width: 981, columns: 2 },
+  { width: 980, columns: 1 },
+  { width: 979, columns: 1 },
+  { width: 900, columns: 1 },
+]) {
+  test(`the Setup cards use ${columns} column(s) at ${width} px`, async ({ page }) => {
+    await openSetup(page, width);
+    const counts = await page
+      .locator(".grid--2")
+      .evaluateAll((els) =>
+        els.map((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length),
+      );
+    expect(counts).toEqual([columns, columns]);
+  });
+}
+
+for (const width of [981, 960, 900]) {
+  test(`the Setup page does not scroll sideways at ${width} px`, async ({ page }) => {
+    await openSetup(page, width);
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
+  });
+}

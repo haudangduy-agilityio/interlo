@@ -1,6 +1,12 @@
-import { GROUP_LABEL_KEY, GROUP_ORDER, SETUP_ITEM_LABEL_KEY, setupFixKey } from "../../ipc/labels";
-import type { ModelsProgressEvent, SetupItem, SetupItemState, SetupStatus } from "../../ipc/types";
-import { useState } from "react";
+import { SETUP_ITEM_LABEL_KEY, setupFixKey } from "../../ipc/labels";
+import type {
+  ModelsProgressEvent,
+  SetupItem,
+  SetupItemId,
+  SetupItemState,
+  SetupStatus,
+} from "../../ipc/types";
+import { useId, useState, type ReactNode } from "react";
 import { useT, type MessageKey } from "../../shared/i18n";
 import type { Async } from "../../shared/useAsync";
 import { ModelDownloadControl } from "../models";
@@ -9,9 +15,9 @@ import {
   AsyncContent,
   Banner,
   Button,
+  Chip,
   EmptyState,
-  Page,
-  Section,
+  Icon,
   type ActionErrorBannerProps,
 } from "../../shared/ui";
 
@@ -37,6 +43,21 @@ const STATE_LABEL: Record<SetupItemState, MessageKey> = {
   error: "setup.state.error",
 };
 
+/** The two item cards, in the order of the numbers 1 to 8. The shell's order does not matter. */
+const VIRTUAL_MIC_ROWS: readonly SetupItemId[] = ["mic", "capture", "vmic", "phones"];
+const MODEL_ROWS: readonly SetupItemId[] = ["sr", "tr", "enV", "viV"];
+
+const ROW_TEXT: Record<SetupItemId, { title: MessageKey; desc: MessageKey }> = {
+  mic: { title: "setup.row.mic.title", desc: "setup.row.mic.desc" },
+  capture: { title: "setup.row.capture.title", desc: "setup.row.capture.desc" },
+  vmic: { title: "setup.row.vmic.title", desc: "setup.row.vmic.desc" },
+  phones: { title: "setup.row.phones.title", desc: "setup.row.phones.desc" },
+  sr: { title: "setup.row.sr.title", desc: "setup.row.sr.desc" },
+  tr: { title: "setup.row.tr.title", desc: "setup.row.tr.desc" },
+  enV: { title: "setup.row.enV.title", desc: "setup.row.enV.desc" },
+  viV: { title: "setup.row.viV.title", desc: "setup.row.viV.desc" },
+};
+
 // The app cannot install a virtual audio device itself, so the owner follows these steps.
 const VIRTUAL_MIC_STEPS: readonly MessageKey[] = ["setup.step1", "setup.step2", "setup.step3"];
 
@@ -51,7 +72,50 @@ function SetupSteps() {
   );
 }
 
+function Card({ title, sub, children }: { title: string; sub?: string; children: ReactNode }) {
+  const id = useId();
+  return (
+    <section className="card" aria-labelledby={id}>
+      <h2 id={id}>{title}</h2>
+      {sub ? <p className="card__sub">{sub}</p> : null}
+      {children}
+    </section>
+  );
+}
+
+interface StepRowProps {
+  /** The text of the circle when the row is not done: the row number, or "!". */
+  mark: string;
+  done: boolean;
+  title: string;
+  desc: ReactNode;
+  /** Extra muted lines under the description: the detected device, the fix sentence. */
+  more?: ReactNode;
+  /** The right cell: a chip, an action, or both. */
+  act?: ReactNode;
+  /** A block under the whole row, such as the setup steps. */
+  below?: ReactNode;
+}
+
+function StepRow({ mark, done, title, desc, more, act, below }: StepRowProps) {
+  return (
+    <li className="step">
+      <span className={done ? "step__n step__n--done" : "step__n"} aria-hidden="true">
+        {done ? <Icon name="check" size={13} /> : mark}
+      </span>
+      <div className="step__body">
+        <b className="step__title">{title}</b>
+        <div className="step__desc">{desc}</div>
+        {more}
+      </div>
+      <div className="step__act">{act}</div>
+      {below}
+    </li>
+  );
+}
+
 interface ItemRowProps {
+  n: number;
   item: SetupItem;
   progress: Readonly<Record<string, ModelsProgressEvent>>;
   onDownload: (id: string) => void;
@@ -59,38 +123,127 @@ interface ItemRowProps {
   canDownloadModels: boolean;
 }
 
-function ItemRow({ item, progress, onDownload, onCancel, canDownloadModels }: ItemRowProps) {
+/** The chip of the right cell, for the three states that have one. */
+function StateChip({ state }: { state: SetupItemState }) {
+  const t = useT();
+  if (state === "ok") return <Chip kind="ok">{t(STATE_LABEL.ok)}</Chip>;
+  if (state === "error") return <Chip kind="error">{t(STATE_LABEL.error)}</Chip>;
+  if (state === "installing")
+    return (
+      <Chip kind="warning">
+        <span className="spin" aria-hidden="true" />
+        {t(STATE_LABEL.installing)}
+      </Chip>
+    );
+  return null;
+}
+
+function ItemRow({ n, item, progress, onDownload, onCancel, canDownloadModels }: ItemRowProps) {
   const [stepsOpen, setStepsOpen] = useState(false);
   const t = useT();
-  const label = t(SETUP_ITEM_LABEL_KEY[item.id]);
+  const text = ROW_TEXT[item.id];
   const notReady = item.state === "missing" || item.state === "error";
   const needsSteps = item.id === "vmic" && notReady;
   const downloadBlocked = item.group === "models" && notReady && !canDownloadModels;
   const fixKey = downloadBlocked ? "models.downloadUnavailable" : setupFixKey(item);
+  // Microphone and meeting audio have no behaviour yet: the button is drawn, disabled.
+  const grant = item.id === "mic" ? "setup.grantAccess" : "setup.install";
+  const stubbed = (item.id === "mic" || item.id === "capture") && notReady;
   return (
-    <li className="list__row">
-      <span>{label}</span>
-      <span className="muted">{item.detail}</span>
-      <span className={`badge badge--${item.state}`}>{t(STATE_LABEL[item.state])}</span>
-      {item.group === "models" ? (
-        <ModelDownloadControl
-          id={item.id}
-          label={label}
-          state={item.state}
-          event={progress[item.id]}
-          onDownload={onDownload}
-          onCancel={onCancel}
-          unavailable={!canDownloadModels}
-        />
-      ) : null}
-      {needsSteps ? (
-        <Button aria-expanded={stepsOpen} onClick={() => setStepsOpen((open) => !open)}>
-          {stepsOpen ? t("setup.hideSteps") : t("setup.showSteps")}
-        </Button>
-      ) : null}
-      {item.state !== "ok" ? <p className="setup-fix muted">{t(fixKey)}</p> : null}
-      {needsSteps && stepsOpen ? <SetupSteps /> : null}
-    </li>
+    <StepRow
+      mark={String(n)}
+      done={item.state === "ok"}
+      title={t(text.title)}
+      desc={
+        <>
+          {t(text.desc)}
+          {item.id === "tr" ? (
+            <>
+              {" "}
+              <Chip kind="warning">{t("setup.nonCommercial")}</Chip>
+            </>
+          ) : null}
+        </>
+      }
+      more={
+        <>
+          {item.detail ? <div className="step__detail muted">{item.detail}</div> : null}
+          {item.state !== "ok" ? <p className="setup-fix muted">{t(fixKey)}</p> : null}
+        </>
+      }
+      act={
+        <>
+          {item.state === "missing" ? (
+            <span className="sr-only">{t(STATE_LABEL.missing)}</span>
+          ) : (
+            <StateChip state={item.state} />
+          )}
+          {stubbed ? (
+            <Button size="sm" unavailable>
+              {t(grant)}
+            </Button>
+          ) : null}
+          {item.group === "models" ? (
+            <ModelDownloadControl
+              id={item.id}
+              label={t(SETUP_ITEM_LABEL_KEY[item.id])}
+              state={item.state}
+              event={progress[item.id]}
+              onDownload={onDownload}
+              onCancel={onCancel}
+              unavailable={!canDownloadModels}
+              compact
+            />
+          ) : null}
+          {needsSteps ? (
+            <Button size="sm" aria-expanded={stepsOpen} onClick={() => setStepsOpen((o) => !o)}>
+              {stepsOpen ? t("setup.hideSteps") : t("setup.showSteps")}
+            </Button>
+          ) : null}
+        </>
+      }
+      below={needsSteps && stepsOpen ? <SetupSteps /> : null}
+    />
+  );
+}
+
+/** The Permissions card: the microphone again, with the macOS permission it needs. */
+function PermissionsCard({ mic }: { mic: SetupItem | undefined }) {
+  const t = useT();
+  return (
+    <Card title={t("setup.card.permissions.title")}>
+      <ul className="step-list">
+        {mic ? (
+          <StepRow
+            mark="!"
+            done={mic.state === "ok"}
+            title={t("setup.row.mic.title")}
+            desc={t("setup.permissions.mic.desc")}
+            act={
+              <>
+                {mic.state === "missing" ? (
+                  <span className="sr-only">{t(STATE_LABEL.missing)}</span>
+                ) : null}
+                {mic.state === "ok" ? <Chip kind="ok">{t(STATE_LABEL.ok)}</Chip> : null}
+                {mic.state === "installing" ? (
+                  <Chip kind="warning">{t("setup.granting")}</Chip>
+                ) : null}
+                {mic.state === "error" ? <Chip kind="error">{t(STATE_LABEL.error)}</Chip> : null}
+                {mic.state === "missing" || mic.state === "error" ? (
+                  <Button size="sm" unavailable>
+                    {t("setup.grantAccess")}
+                  </Button>
+                ) : null}
+              </>
+            }
+          />
+        ) : null}
+      </ul>
+      <Banner kind="info">
+        <Icon name="shield" size={16} />
+        <span>{t("setup.permissions.network")}</span>
+      </Banner>
+    </Card>
   );
 }
 
@@ -104,11 +257,35 @@ export function SetupView({
   canDownloadModels = true,
 }: SetupViewProps) {
   const t = useT();
+  const items = status.status === "done" ? status.data.items : [];
+  const readyCount = items.filter((i) => i.state === "ok").length;
+  const itemRows = (ids: readonly SetupItemId[], first: number, list: readonly SetupItem[]) =>
+    ids.flatMap((id, index) => {
+      const item = list.find((i) => i.id === id);
+      return item
+        ? [
+            <ItemRow
+              key={id}
+              n={first + index}
+              item={item}
+              progress={progress}
+              onDownload={onDownload}
+              onCancel={onCancel}
+              canDownloadModels={canDownloadModels}
+            />,
+          ]
+        : [];
+    });
   return (
-    <Page
-      title={t("nav.setup")}
-      actions={<Button onClick={onRecheck}>{t("setup.checkAgain")}</Button>}
-    >
+    <div className="page">
+      <header className="setup__head">
+        <h1>{t("setup.title")}</h1>
+        {items.length > 0 ? (
+          <Chip kind={readyCount === 8 ? "ok" : "warning"}>
+            {t("setup.ready", { count: readyCount })}
+          </Chip>
+        ) : null}
+      </header>
       {error ? <ActionErrorBanner {...error} /> : null}
       <AsyncContent
         state={status}
@@ -119,36 +296,32 @@ export function SetupView({
       >
         {(s) => (
           <>
-            {s.canStart ? (
-              <Banner kind="info">{t("setup.complete")}</Banner>
-            ) : (
-              <Banner kind="warning">
-                {t("setup.notOnYet", { groups: s.missingGroups.join(", ") })}
-              </Banner>
-            )}
-            {GROUP_ORDER.map((group) => {
-              const items = s.items.filter((i) => i.group === group);
-              if (items.length === 0) return null;
-              return (
-                <Section key={group} title={t(GROUP_LABEL_KEY[group])}>
-                  <ul className="list" aria-label={t(GROUP_LABEL_KEY[group])}>
-                    {items.map((i) => (
-                      <ItemRow
-                        key={i.id}
-                        item={i}
-                        progress={progress}
-                        onDownload={onDownload}
-                        onCancel={onCancel}
-                        canDownloadModels={canDownloadModels}
-                      />
-                    ))}
-                  </ul>
-                </Section>
-              );
-            })}
+            <div className="grid grid--2">
+              <Card title={t("setup.card.vmic.title")} sub={t("setup.card.vmic.sub")}>
+                <ul className="step-list">{itemRows(VIRTUAL_MIC_ROWS, 1, s.items)}</ul>
+              </Card>
+              <Card title={t("setup.card.models.title")} sub={t("setup.card.models.sub")}>
+                <ul className="step-list">{itemRows(MODEL_ROWS, 5, s.items)}</ul>
+              </Card>
+            </div>
+            <div className="grid grid--2">
+              <PermissionsCard mic={s.items.find((i) => i.id === "mic")} />
+              <Card title={t("setup.card.finish.title")} sub={t("setup.card.finish.sub")}>
+                <div className="actions-row">
+                  <Button onClick={onRecheck}>{t("setup.recheck")}</Button>
+                  <Button unavailable>
+                    <Icon name="volume" size={14} />
+                    {t("setup.playTest")}
+                  </Button>
+                  <Button variant="primary" unavailable>
+                    {t("setup.finish")}
+                  </Button>
+                </div>
+              </Card>
+            </div>
           </>
         )}
       </AsyncContent>
-    </Page>
+    </div>
   );
 }

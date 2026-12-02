@@ -11,6 +11,13 @@ const PATHS = {
   stop: "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z",
   chev: "m6 9 6 6 6-6",
   panel: "M5.5 5h13A2 2 0 0 1 20.5 7v10a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM9.5 5v14",
+  check: "m5 12 5 5L20 7",
+  download: "M12 4v11M7 11l5 5 5-5M5 20h14",
+  volume: "M4 9v6h4l5 4V5L8 9zM16 9a4 4 0 0 1 0 6",
+  shield: "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z",
+  // The wireframe draws the sliders icon with the same shape as `setup`.
+  sliders:
+    "M4 7h9M17 7h3M4 17h3M11 17h9M17 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM11 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0z",
 } as const;
 
 export type IconName = keyof typeof PATHS;

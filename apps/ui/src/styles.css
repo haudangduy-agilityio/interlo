@@ -158,6 +158,13 @@ a {
   margin-top: 8px;
   opacity: 0.45;
 }
+.localcard__ram {
+  display: block;
+  margin-top: 6px;
+  color: var(--mute);
+  font-family: var(--font-mono);
+  font-size: var(--size-11);
+}
 .main {
   display: flex;
   flex-direction: column;
@@ -227,6 +234,10 @@ a {
   place-items: center;
   color: var(--acc);
   text-decoration: none;
+}
+.iconwrap {
+  position: relative;
+  display: inline-flex;
 }
 .iconbtn:hover:not(:disabled) {
   background: var(--sunk);
@@ -537,6 +548,107 @@ a {
   margin: 0;
 }
 
+/* ---------- Setup page (TASK-272): header, numbered rows, card subtitle ---------- */
+.setup__head {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.setup__head h1 {
+  margin: 0;
+  font-weight: 700;
+  font-size: var(--size-26);
+}
+/* The wireframe card is a block: the title's 10 px bottom margin and the subtitle's 2 px top
+   margin collapse to 10 px. */
+.card {
+  display: block;
+}
+.card h2 {
+  margin: 0 0 10px;
+}
+.card .banner {
+  margin-top: 10px;
+}
+.card__sub {
+  margin: 2px 0 10px;
+  color: var(--mute);
+  font-size: var(--size-13);
+}
+.step-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.step {
+  display: grid;
+  grid-template-columns: 28px 1fr auto;
+  gap: 12px;
+  align-items: center;
+  padding: 12px 0;
+}
+.step + .step {
+  border-top: 1px solid var(--line);
+}
+.step__n {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-pill);
+  background: var(--sunk);
+  color: var(--mute);
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: var(--size-12);
+}
+.step__n--done {
+  background: var(--acc-soft);
+  color: var(--acc);
+}
+.step__body {
+  min-width: 0;
+}
+.step__desc,
+.step__detail {
+  color: var(--mute);
+  font-size: var(--size-12-5);
+}
+.step__body .setup-fix {
+  margin: 4px 0 0;
+  font-size: var(--size-12-5);
+}
+.step__act {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+}
+.step > .steps {
+  grid-column: 1 / -1;
+}
+.card .banner__text {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+.spin {
+  width: 12px;
+  height: 12px;
+  border-radius: var(--radius-pill);
+  border: 2px solid var(--sunk);
+  border-top-color: var(--acc);
+  animation: spin 0.9s linear infinite;
+  display: inline-block;
+  flex: none;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 /* ---------- Banner ---------- */
 .banner {
   display: flex;
@@ -810,7 +922,8 @@ a {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .dot--live::after {
+  .dot--live::after,
+  .spin {
     animation: none;
   }
 }

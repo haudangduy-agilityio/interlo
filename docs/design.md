@@ -172,6 +172,10 @@ There is no spacing scale: the wireframe has none. Do not add spacing tokens bef
 | Dialog | 440 px wide at most, 20 px padding |
 | Settings sheet | 860 by 560 px at most, navigation column 210 px |
 | Command bar | 560 px wide at most, 90 px from the top |
+| Setup page: card rows | two equal columns, 14 px gap; one column at 980 px and below (`max-width: 980px`) |
+| Setup page: row | grid 28 px / 1fr / auto, 12 px gap, 12 px 0 padding, a `line` hairline above every row but the first |
+| Setup page: number circle | 26 px, `radius-pill`, `size-12`, bold; a tick on `acc-soft` when ready |
+| Setup page: header and card text | header row 12 px gap, items centred; card title `size-16`; card subtitle `size-13` in `mute`, margin 2 px 0 10 px |
 | Compact live window | 360 px wide, 22 px from the right and bottom |
 | Subtitle bar | 640 px wide at most, 96 px from the bottom |
 | Menu bar | 28 px high |
@@ -205,5 +209,5 @@ What is still open:
 
 | Area | In the code today | Should be |
 |---|---|---|
-| Layout of Live, Setup, Meetings and detail, Workspace, settings sheet and dialogs | the old single-column layout, restyled with the tokens | the wireframe layout (tickets M1-51a to M1-51e) |
+| Layout of Live, Meetings and detail, Workspace, settings sheet and dialogs (Setup and the shell are done, TASK-272) | the old single-column layout, restyled with the tokens | the wireframe layout (tickets M1-51a to M1-51e) |
 | `Toggle`, `Field` | not built | the wireframe components (X-50) |
