@@ -55,6 +55,8 @@ in the fixed order `"headphones"`, `"meetingMic"`, `"meetingApp"`, `"routing"`
 | set_setting | `{ key, value }` | nothing | INVALID_INPUT, NOT_IMPLEMENTED (input is valid, nothing is stored yet) |
 | list_notes | none | `Note[]`, newest first | NOT_IMPLEMENTED (default build) |
 | add_note | `{ text, tag }` | `Note` | INVALID_INPUT, NOT_IMPLEMENTED (input is valid, nothing is stored yet) |
+| correct_line | `{ meetingId, lineId, text }` | `{ lineId, text, createdAtMs }` | INVALID_INPUT, MEETING_RUNNING (`A meeting is running.`), NOT_IMPLEMENTED (input is valid and no meeting runs; no store is open in the app yet) |
+| revert_line_correction | `{ meetingId, lineId }` | nothing | INVALID_INPUT, MEETING_RUNNING (`A meeting is running.`), NOT_IMPLEMENTED (as for `correct_line`) |
 
 Behaviour rules:
 
@@ -172,6 +174,20 @@ Behaviour rules:
   holds the trimmed text and the normalized tag.
 - Ids (`meetingId`, `Note.id`) are unique, also when two are made in the same
   millisecond. Treat them as opaque strings.
+- Caption corrections (`correct_line`, `revert_line_correction`): a saved final line is
+  never rewritten. A correction is a separate record beside the line, kept on this Mac
+  only; every correction is kept, and a revert goes back to the original text. Only the
+  text the speaker said can be fixed, not the translation or the voice. The commands
+  refuse in this order: INVALID_INPUT (a `meetingId`, `lineId` or `text` that is not
+  text; `text` empty after trimming, with a control character, or longer than 2000
+  characters after trimming, counted in characters and not bytes), then MEETING_RUNNING
+  (a meeting is starting or running), then NOT_IMPLEMENTED. The result holds the trimmed
+  text. No message carries the correction text. An unknown line, a line of another
+  meeting, a line that is not final and a revert with nothing to revert are refused by
+  the store before anything is written.
+- Export rule, one sentence: An export uses the effective text of a line and does not carry the original text.
+  The effective text is the newest correction of the line, else the saved text. No export
+  exists yet; the export must follow this rule when it is built.
 
 SETUP_INCOMPLETE message: `Finish setup first. Not turned on yet: <groups>.`
 where `<groups>` is `SetupStatus.missingGroups` joined with ", " (never empty when

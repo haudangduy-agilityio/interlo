@@ -52,7 +52,7 @@ fn point(text: &str, ids: &[&str]) -> Point {
 }
 
 #[test]
-fn a_new_store_has_schema_v1_and_a_second_open_keeps_the_version() {
+fn a_new_store_has_the_current_schema_and_a_second_open_keeps_the_version() {
     let path = std::env::temp_dir().join(format!("records-{}.db", std::process::id()));
     {
         let s = Store::open(&path).expect("open");
@@ -60,7 +60,7 @@ fn a_new_store_has_schema_v1_and_a_second_open_keeps_the_version() {
     }
     {
         let s = Store::open(&path).expect("second open");
-        assert_eq!(s.schema_version().expect("version"), 1);
+        assert_eq!(s.schema_version().expect("version"), store::SCHEMA_VERSION);
     }
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

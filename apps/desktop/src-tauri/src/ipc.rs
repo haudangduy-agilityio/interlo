@@ -246,6 +246,22 @@ pub struct CancelModelDownloadArgs {
     pub id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CorrectLineArgs {
+    pub meeting_id: String,
+    pub line_id: String,
+    /// The fixed text of what the speaker said. Checked by `store::CorrectionText`.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RevertLineCorrectionArgs {
+    pub meeting_id: String,
+    pub line_id: String,
+}
+
 // ---- models ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +378,17 @@ pub struct Note {
     pub id: String,
     pub text: String,
     pub tag: Option<String>,
+    pub created_at_ms: u64,
+}
+
+// ---- caption corrections ----
+
+/// The result of `correct_line`: the fixed text as it was kept (trimmed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CorrectedLine {
+    pub line_id: String,
+    pub text: String,
     pub created_at_ms: u64,
 }
 

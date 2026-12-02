@@ -22,9 +22,10 @@ use interlo_desktop::events::{
     MODELS_PROGRESS,
 };
 use interlo_desktop::ipc::{
-    AddNoteArgs, AppSettings, CancelModelDownloadArgs, DownloadModelArgs, ErrorCode, IpcError,
-    MeetingHandle, MeetingMode, MeetingSummary, ModelInfo, Note, SetMuteArgs, SetSettingArgs,
-    SetupGroup, SetupStatus, StartMeetingArgs,
+    AddNoteArgs, AppSettings, CancelModelDownloadArgs, CorrectLineArgs, CorrectedLine,
+    DownloadModelArgs, ErrorCode, IpcError, MeetingHandle, MeetingMode, MeetingSummary, ModelInfo,
+    Note, RevertLineCorrectionArgs, SetMuteArgs, SetSettingArgs, SetupGroup, SetupStatus,
+    StartMeetingArgs,
 };
 use model_store::DownloadRegistry;
 use serde::de::DeserializeOwned;
@@ -488,4 +489,97 @@ fn a_renamed_or_extra_argument_does_not_fit_the_rust_arguments() {
         serde_json::from_value::<CancelModelDownloadArgs>(json!({ "id": "sr", "x": 1 })).is_err()
     );
     assert!(serde_json::from_value::<CancelModelDownloadArgs>(json!({})).is_err());
+}
+
+// ---- caption corrections (TASK-281) ----
+
+#[test]
+fn corrected_line_round_trips() {
+    let wire = serde_json::json!({ "lineId": "u7", "text": "hello world", "createdAtMs": 1_763_000_000_000_u64 });
+    let dto: CorrectedLine = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(dto.line_id, "u7");
+    assert_eq!(serde_json::to_value(&dto).unwrap(), wire);
+    let mut extra = wire;
+    extra["original"] = serde_json::json!("hello wrold");
+    // the result never carries the original text: it has no such field to fill
+    assert_eq!(
+        serde_json::to_value(serde_json::from_value::<CorrectedLine>(extra).unwrap())
+            .unwrap()
+            .get("original"),
+        None
+    );
+}
+
+#[test]
+fn correction_args_use_camel_case_and_reject_unknown_keys() {
+    let wire = serde_json::json!({ "meetingId": "m1", "lineId": "u1", "text": "fixed" });
+    let args: CorrectLineArgs = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&args).unwrap(), wire);
+    let wire = serde_json::json!({ "meetingId": "m1", "lineId": "u1" });
+    let args: RevertLineCorrectionArgs = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&args).unwrap(), wire);
+    for bad in [
+        serde_json::json!({ "meetingId": "m1", "lineId": "u1" }),
+        serde_json::json!({ "meetingId": "m1", "lineId": "u1", "text": "x", "x": 1 }),
+        serde_json::json!({ "meetingId": 1, "lineId": "u1", "text": "x" }),
+    ] {
+        assert!(
+            serde_json::from_value::<CorrectLineArgs>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(serde_json::from_value::<RevertLineCorrectionArgs>(
+        serde_json::json!({ "meetingId": "m1", "lineId": "u1", "text": "x" })
+    )
+    .is_err());
+}
+
+fn contract_text() -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/ipc-contract.md");
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// The row of the command table that starts with `| <command> |`.
+fn command_row(doc: &str, command: &str) -> String {
+    let start = format!("| {command} |");
+    doc.lines()
+        .find(|l| l.starts_with(&start))
+        .unwrap_or_else(|| panic!("no row for {command}"))
+        .to_string()
+}
+
+#[test]
+fn contract_lists_both_commands() {
+    let doc = contract_text();
+
+    let correct = command_row(&doc, "correct_line");
+    assert!(
+        correct.contains("`{ meetingId, lineId, text }`"),
+        "{correct}"
+    );
+    assert!(
+        correct.contains("`{ lineId, text, createdAtMs }`"),
+        "{correct}"
+    );
+    for code in ["INVALID_INPUT", "MEETING_RUNNING", "NOT_IMPLEMENTED"] {
+        assert!(correct.contains(code), "{code}: {correct}");
+    }
+
+    let revert = command_row(&doc, "revert_line_correction");
+    assert!(revert.contains("`{ meetingId, lineId }`"), "{revert}");
+    for code in ["INVALID_INPUT", "MEETING_RUNNING", "NOT_IMPLEMENTED"] {
+        assert!(revert.contains(code), "{code}: {revert}");
+    }
+}
+
+#[test]
+fn contract_states_the_export_rule() {
+    let doc = contract_text();
+
+    assert!(
+        doc.contains(
+            "An export uses the effective text of a line and does not carry the original text."
+        ),
+        "the export rule is missing"
+    );
 }
