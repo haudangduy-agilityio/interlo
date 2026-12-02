@@ -99,6 +99,25 @@ describe("Setup measures (AC-10)", () => {
     expect(d).toContain("align-items: center");
   });
 
+  it("the actions cell pushes its content to the right edge", () => {
+    expect(declarations(".step__act")).toContain("justify-content: flex-end");
+  });
+
+  it("the setup steps list spans the whole row, under the title and the actions", () => {
+    expect(declarations(".step > .steps")).toContain("grid-column: 1 / -1");
+  });
+
+  it("the loading spinner is 20px with a 3px ring, and the one inside a chip is 12px with 2px", () => {
+    const d = declarations(".spin");
+    expect(d).toContain("width: 20px");
+    expect(d).toContain("height: 20px");
+    expect(d).toContain("border: 3px solid var(--sunk)");
+    const chip = declarations(".chip .spin");
+    expect(chip).toContain("width: 12px");
+    expect(chip).toContain("height: 12px");
+    expect(chip).toContain("border-width: 2px");
+  });
+
   it("the spinner is a token-coloured ring that stops for reduced motion", () => {
     const d = declarations(".spin");
     expect(d).toContain("border-radius: var(--radius-pill)");

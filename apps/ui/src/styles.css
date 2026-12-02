@@ -634,14 +634,19 @@ a {
   align-items: center;
 }
 .spin {
-  width: 12px;
-  height: 12px;
+  width: 20px;
+  height: 20px;
   border-radius: var(--radius-pill);
-  border: 2px solid var(--sunk);
+  border: 3px solid var(--sunk);
   border-top-color: var(--acc);
   animation: spin 0.9s linear infinite;
   display: inline-block;
   flex: none;
+}
+.chip .spin {
+  width: 12px;
+  height: 12px;
+  border-width: 2px;
 }
 @keyframes spin {
   to {

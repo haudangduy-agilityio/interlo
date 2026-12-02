@@ -80,7 +80,10 @@ describe("Setup header (AC-1)", () => {
 
   it("counts headphones like every other item", () => {
     renderSetup(status({ phones: "missing" }));
-    expect(screen.getByText("7 of 8 ready")).toBeTruthy();
+    const chip = screen.getByText("7 of 8 ready");
+    // 7 of 8 is not ready yet: the chip stays a warning until the eighth item is ready.
+    expect(kindOf(chip)).toContain("chip--warning");
+    expect(kindOf(chip)).not.toContain("chip--ok");
   });
 
   it("has no Check again or Re-check button in the header, and no banner", () => {

@@ -145,6 +145,22 @@ describe("Setup model rows show download progress", () => {
     expect(calls(invoke, "download_model")).toEqual([]);
   });
 
+  it("Re-check clears the error of a refused download and starts no new download", async () => {
+    const { user, transport } = renderApp({
+      screen: "setup",
+      failing: { download_model: { code: "NOT_IMPLEMENTED", message: "Download is not built." } },
+    });
+    const invoke = vi.spyOn(transport, "invoke");
+    await user.click(await screen.findByRole("button", { name: "Download English voice model" }));
+    await acceptLicenceAndDownload(user);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    const attempts = calls(invoke, "download_model").length;
+
+    await user.click(screen.getByRole("button", { name: "Re-check" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(calls(invoke, "download_model")).toHaveLength(attempts);
+  });
+
   it("a finished download (ok event) loads the setup list again", async () => {
     const { emit, transport } = renderApp({ screen: "setup" });
     await screen.findByRole("button", { name: "Download English voice model" });
