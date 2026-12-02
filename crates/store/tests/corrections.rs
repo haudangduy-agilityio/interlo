@@ -676,11 +676,12 @@ fn delete_removes_corrections_in_the_same_transaction() {
     assert_eq!(left[0].1, "m2");
     assert!(s.correction_history("m1", "u1").unwrap().is_empty());
 
-    // The delete cannot be done in pieces: a failure rolls the corrections back.
+    // The delete cannot be done in pieces: a failure after the meeting row is
+    // gone (the cleanup mark is the last statement of the transaction) rolls the
+    // corrections back with it.
     let s = store_with_lines();
     s.add_correction("m1", "u1", &text("fix one"), 1).unwrap();
-    // The jobs are deleted after the corrections inside the same transaction.
-    s.conn().execute_batch("DROP TABLE jobs").unwrap();
+    s.conn().execute_batch("DROP TABLE settings").unwrap();
 
     assert!(s.delete_meeting("m1").is_err());
 
