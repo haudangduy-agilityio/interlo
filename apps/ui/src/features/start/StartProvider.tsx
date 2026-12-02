@@ -33,7 +33,7 @@ const StartContext = createContext<StartApi | null>(null);
 /** Owns the "Before you start" dialog, so the top bar and Home start a meeting the same way. */
 export function StartProvider({ children }: { children: ReactNode }) {
   const { dispatch } = useAppState();
-  const { state: setup, refresh } = useSetupStatus();
+  const { refresh } = useSetupStatus();
   const { session, start, stop, showError, clearStartFailure } = useSession();
   const t = useT();
   const startForm = useStartForm();
@@ -60,21 +60,19 @@ export function StartProvider({ children }: { children: ReactNode }) {
         return true;
       };
       if (showSession()) return;
+      // A fresh check at every Start: the cached one can be old, and the headphones answer is
+      // pre-filled from it (D-194), so a pair unplugged since then must not stay ticked.
       let status: SetupStatus;
-      if (setup.status === "done") {
-        status = setup.data;
-      } else {
-        try {
-          status = await refresh();
-        } catch (e) {
-          // A session may have begun even when the setup check cannot run.
-          if (showSession()) return;
-          toast(t("start.checkFailed", { message: toUiError(e).message }), "error");
-          return;
-        }
-        // A session may have begun during the check.
+      try {
+        status = await refresh();
+      } catch (e) {
+        // A session may have begun even when the setup check cannot run.
         if (showSession()) return;
+        toast(t("start.checkFailed", { message: toUiError(e).message }), "error");
+        return;
       }
+      // A session may have begun during the check.
+      if (showSession()) return;
       if (!status.canStart) {
         dispatch({ type: "navigate", screen: "setup" });
         toast(t("start.finishSetup", { groups: status.missingGroups.join(", ") }));
@@ -84,7 +82,7 @@ export function StartProvider({ children }: { children: ReactNode }) {
       setMode(chosen);
       begin(headphonesDetected(status));
     },
-    [setup, refresh, toast, t, dispatch, clearStartFailure, begin],
+    [refresh, toast, t, dispatch, clearStartFailure, begin],
   );
 
   // A failed start belongs to the dialog that showed it. Closing it forgets the failure, and

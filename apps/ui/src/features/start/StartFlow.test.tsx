@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { sampleModels } from "../../ipc/mockTransport";
+import { sampleModels, type MockTransport } from "../../ipc/mockTransport";
+import type { SetupStatus } from "../../ipc/types";
 import { createManualClock } from "../../shared/testing/manualClock";
 import { ensureChecked } from "../../shared/testing/flows";
 import { renderApp, type RenderAppOptions } from "../../shared/testing/renderApp";
@@ -342,5 +343,67 @@ describe("Headphones answer is pre-filled in the dialog from Home and the top ba
     const dialog = await screen.findByRole("dialog", { name: PANEL });
     expect(dialogCheckbox(dialog, HEADPHONES)).toBe(false);
     expect(dialogCheckbox(dialog, MEETING_MIC)).toBe(false);
+  });
+});
+
+describe("Headphones answer reads a fresh setup check at every Start", () => {
+  const isTicked = (root: HTMLElement) =>
+    (within(root).getByRole("checkbox", { name: HEADPHONES }) as HTMLInputElement).checked;
+
+  /** From now on `check_setup` reports that the headphones are gone. The cached report stays old. */
+  function unplugHeadphones(transport: MockTransport) {
+    const real = transport.invoke.bind(transport) as (
+      cmd: string,
+      args?: unknown,
+    ) => Promise<unknown>;
+    vi.spyOn(transport, "invoke").mockImplementation((async (cmd: string, args?: unknown) => {
+      const result = await real(cmd, args);
+      if (cmd !== "check_setup") return result;
+      const status = result as SetupStatus;
+      return {
+        ...status,
+        items: status.items.map((i) => (i.id === "phones" ? { ...i, state: "missing" } : i)),
+      };
+    }) as never);
+  }
+
+  it("leaves the dialog box empty when the headphones were unplugged after the first check", async () => {
+    const { user, transport } = renderApp({
+      screen: "home",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    const start = await topBarStart();
+    unplugHeadphones(transport);
+    await user.click(start);
+    const dialog = await screen.findByRole("dialog", { name: PANEL });
+    expect(isTicked(dialog)).toBe(false);
+  });
+
+  it("leaves the Live panel box empty when the headphones were unplugged after the first check", async () => {
+    const { user, transport } = renderApp({
+      screen: "live",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    const start = await liveStart();
+    unplugHeadphones(transport);
+    await user.click(start);
+    const panel = await screen.findByRole("region", { name: PANEL });
+    expect(isTicked(panel)).toBe(false);
+  });
+
+  it("leaves the Live panel box empty when the setup check cannot run", async () => {
+    const { user, transport } = renderApp({
+      screen: "live",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    const start = await liveStart();
+    const real = transport.invoke.bind(transport) as (c: string, a?: unknown) => Promise<unknown>;
+    vi.spyOn(transport, "invoke").mockImplementation(((cmd: string, args?: unknown) =>
+      cmd === "check_setup"
+        ? Promise.reject(new Error("probe failed"))
+        : real(cmd, args)) as never);
+    await user.click(start);
+    const panel = await screen.findByRole("region", { name: PANEL });
+    expect(isTicked(panel)).toBe(false);
   });
 });

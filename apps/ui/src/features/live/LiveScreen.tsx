@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { useAppState, useToast } from "../../app/AppState";
-import { useSetupStatus } from "../../app/SetupStatusProvider";
 import { useClient } from "../../ipc/ClientProvider";
 import { toUiError } from "../../ipc/errors";
 import { isPaused } from "../../ipc/meetingSession";
@@ -21,7 +20,6 @@ export function LiveScreen() {
   const [mode, setMode] = useState<MeetingMode>("both");
   const { banner, fail, clear } = useActionFailure();
   const startForm = useStartForm();
-  const { state: setup } = useSetupStatus();
 
   const setupBlocked = session.startFailure?.kind === "setup-incomplete";
   const settingsOpen = app.settingsOpen;
@@ -46,6 +44,18 @@ export function LiveScreen() {
       cancelled = true;
     };
   }, [setupBlocked, settingsOpen, client, clearStartFailure]);
+
+  // The headphones answer is pre-filled from a fresh setup check (D-194). When the check cannot
+  // run, the box stays empty: the owner confirms it by hand, which is the safe side.
+  const openStartPanel = async () => {
+    let detected = false;
+    try {
+      detected = headphonesDetected(await client.checkSetup());
+    } catch {
+      // Left empty on purpose; the Start gate still asks the owner.
+    }
+    startForm.begin(detected);
+  };
 
   const confirmStart = async () => {
     const outcome = await start(toStartArgs(mode, startForm.form));
@@ -85,7 +95,7 @@ export function LiveScreen() {
           />
         ) : null
       }
-      onStart={() => startForm.begin(setup.status === "done" && headphonesDetected(setup.data))}
+      onStart={() => void openStartPanel()}
       onStop={() => run(stop)}
       onToggleMute={(direction: Direction) => {
         const muted = direction === "out" ? session.mutedOut : session.mutedIn;
