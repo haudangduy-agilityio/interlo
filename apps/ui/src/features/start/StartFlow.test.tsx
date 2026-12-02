@@ -109,7 +109,9 @@ describe("Before you start panel on Live", () => {
       .getAllByRole("listitem")
       .map((li) => li.textContent);
     expect(steps).toHaveLength(2);
-    expect(steps[0]).toContain("Put on headphones");
+    expect(steps[0]).toBe(
+      'Choose headphones as the sound output of your Mac, then tick "I use headphones".',
+    );
     expect(steps[1]).toContain("Choose your meeting app");
 
     // The panel stays open and keeps what the owner already confirmed.

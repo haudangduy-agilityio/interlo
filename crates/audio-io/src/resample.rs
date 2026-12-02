@@ -9,6 +9,8 @@
 //! - `Resampler::process` is CONTROL SIDE ONLY. It grows a `Vec`, which can
 //!   allocate, so it belongs to file import, tests and set-up code, never to
 //!   the callback.
+//! - `resample_sentence` is CONTROL SIDE ONLY too: it converts one whole
+//!   sentence for an output.
 //! - `PassthroughResampler` and `RateConverter` implement both; the same holds
 //!   for every converter added later. `RateConverter` turns any input rate into
 //!   `TARGET_SAMPLE_RATE` with everything allocated in `new`.
@@ -76,10 +78,10 @@ impl Resampler for PassthroughResampler {
     }
 }
 
-/// Lowest and highest input rate the converter accepts (Hz). A rate far outside
-/// the sound-card range would size the scratch buffers by an absurd factor.
-const MIN_INPUT_RATE: u32 = 8_000;
-const MAX_INPUT_RATE: u32 = 768_000;
+/// Lowest and highest sound-card rate a converter accepts (Hz). A rate far
+/// outside this range would size the buffers by an absurd factor.
+pub(crate) const MIN_RATE: u32 = 8_000;
+pub(crate) const MAX_RATE: u32 = 768_000;
 
 /// A sample rate the converter cannot be built for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -119,7 +121,7 @@ impl RateConverter {
                 kind: ConverterKind::Pass,
             });
         }
-        if !(MIN_INPUT_RATE..=MAX_INPUT_RATE).contains(&rate_in) {
+        if !(MIN_RATE..=MAX_RATE).contains(&rate_in) {
             return Err(UnsupportedRate(rate_in));
         }
         let rate = usize::try_from(rate_in).map_err(|_| UnsupportedRate(rate_in))?;
@@ -211,6 +213,41 @@ impl Resampler for RateConverter {
     }
 }
 
+/// Rate of the made audio of a sentence (Hz).
+pub const SENTENCE_SAMPLE_RATE: u32 = 48_000;
+
+/// Converts a whole sentence, mono at `SENTENCE_SAMPLE_RATE`, to `rate_out`.
+/// The result starts with the first sample of the sentence and ends with its
+/// last one: the converter delay is cut off and the tail is pushed out. Its
+/// length is the input length at the new rate, rounded up.
+///
+/// CONTROL SIDE ONLY: it allocates.
+pub fn resample_sentence(sentence: &[f32], rate_out: u32) -> Result<Vec<f32>, UnsupportedRate> {
+    let unsupported = UnsupportedRate(rate_out);
+    if !(MIN_RATE..=MAX_RATE).contains(&rate_out) {
+        return Err(unsupported);
+    }
+    if rate_out == SENTENCE_SAMPLE_RATE {
+        return Ok(sentence.to_vec());
+    }
+    let mut fft = rubato::Fft::<f32>::new(
+        SENTENCE_SAMPLE_RATE as usize,
+        rate_out as usize,
+        // 10 ms of input per chunk, rounded by the converter to fit the rates.
+        SENTENCE_SAMPLE_RATE as usize / 100,
+        1,
+        rubato::FixedSync::Input,
+    )
+    .map_err(|_| unsupported)?;
+    let input =
+        rubato::audioadapter_buffers::direct::InterleavedSlice::new(sentence, 1, sentence.len())
+            .map_err(|_| unsupported)?;
+    let converted = fft
+        .process_all(&input, sentence.len(), None)
+        .map_err(|_| unsupported)?;
+    Ok(converted.take_data())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,6 +307,58 @@ mod tests {
         // Enough to complete the chunk (480 samples at 48 kHz) gives 160 at 16 kHz.
         let produced = c.process_into(&[0.1; 470], &mut out).unwrap();
         assert_eq!(produced, 160);
+    }
+
+    /// A 440 Hz tone of `len` samples at `rate`, faded over 2 ms at both ends
+    /// of a sentence of `seconds`.
+    fn faded_tone(rate: u32, len: usize, seconds: f64) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let t = i as f64 / f64::from(rate);
+                let edge = (t / 0.002).min((seconds - t) / 0.002).clamp(0.0, 1.0);
+                (0.5 * edge * (std::f64::consts::TAU * 440.0 * t).sin()) as f32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sentence_resample_keeps_both_ends_and_length() {
+        // One second and 7 samples: no multiple of a converter chunk.
+        const LEN: usize = 48_007;
+        let seconds = LEN as f64 / 48_000.0;
+        let sentence = faded_tone(48_000, LEN, seconds);
+        for (rate, len) in [
+            (48_000, 48_007),
+            (44_100, 44_107),
+            (24_000, 24_004),
+            (16_000, 16_003),
+        ] {
+            let converted = resample_sentence(&sentence, rate).unwrap();
+
+            assert_eq!(converted.len(), len, "{rate} Hz");
+            // The same tone at the new rate, sample by sample: nothing shifted,
+            // nothing lost at the start or the end.
+            let ideal = faded_tone(rate, len, seconds);
+            let worst = converted
+                .iter()
+                .zip(&ideal)
+                .map(|(got, want)| (got - want).abs())
+                .enumerate()
+                .fold((0, 0.0f32), |a, b| if b.1 > a.1 { b } else { a });
+            assert!(
+                worst.1 < 0.02,
+                "{rate} Hz: {} at sample {}",
+                worst.1,
+                worst.0
+            );
+            assert_eq!(resample_sentence(&[], rate), Ok(Vec::new()), "{rate} Hz");
+        }
+        for rate in [0, 7_999, 768_001] {
+            assert_eq!(
+                resample_sentence(&sentence, rate),
+                Err(UnsupportedRate(rate))
+            );
+        }
     }
 
     #[test]

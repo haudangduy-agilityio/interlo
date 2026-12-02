@@ -264,7 +264,8 @@ fn child_without_a_violation() {
 
 // --- The real callback core passes the guard ---
 
-use audio_io::{ring_buffer, MicCallback};
+use audio_io::{ring_buffer, MicCallback, OutputCallback, OutputFailure};
+use std::num::NonZeroU16;
 
 /// Blocks fed after the warm-up block (AC-05).
 const BLOCKS_MEASURED: usize = 1000;
@@ -361,4 +362,46 @@ fn the_microphone_callback_runs_inside_a_section() {
     assert_eq!(sections_entered(), before + 2);
     #[cfg(not(debug_assertions))]
     assert_eq!(sections_entered(), before);
+}
+
+#[test]
+fn output_callback_allocates_and_locks_nothing() {
+    const FRAMES: usize = 480;
+    count_mode();
+    let (mut producer, consumer) = ring_buffer(4096);
+    let mut callback = OutputCallback::new(consumer, NonZeroU16::new(2).unwrap());
+    let counters = callback.counters();
+    let failure = OutputFailure::default();
+    let samples = vec![0.25f32; FRAMES];
+    let mut block = vec![0.0f32; FRAMES * 2];
+    // Warm-up outside the measurement: one-time lazy set-up is not the callback's.
+    callback.fill(&mut block);
+    let violations = thread_violations();
+    let sections = sections_entered();
+
+    for index in 0..BLOCKS_MEASURED {
+        // Every other block finds the ring empty.
+        if index % 2 == 0 {
+            producer.push_slice(&samples);
+        }
+        callback.fill(&mut block);
+        // The library sends error reports from the audio thread too.
+        failure.report(cpal::ErrorKind::Xrun);
+        failure.report(cpal::ErrorKind::DeviceNotAvailable);
+    }
+
+    assert_eq!(
+        thread_violations(),
+        violations,
+        "the output callback allocated or took a lock"
+    );
+    // Both entry points ran inside a section, so the guard watched every call.
+    #[cfg(debug_assertions)]
+    assert_eq!(sections_entered(), sections + 3 * BLOCKS_MEASURED as u64);
+    #[cfg(not(debug_assertions))]
+    assert_eq!(sections_entered(), sections);
+    let half = (FRAMES * BLOCKS_MEASURED / 2) as u64;
+    assert_eq!(counters.frames_taken(), half);
+    assert_eq!(counters.silent_frames(), half + FRAMES as u64);
+    assert!(failure.failed());
 }

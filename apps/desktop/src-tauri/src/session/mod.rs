@@ -12,5 +12,6 @@ pub mod policy;
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
+mod voice;
 
 pub use controller::Session;

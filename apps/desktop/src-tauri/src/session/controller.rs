@@ -1,27 +1,30 @@
 //! The one session of the app: its refusals, its start, its stop and its end.
 //!
-//! Slow work (the setup check, the load, opening the microphone) runs without a
-//! lock. After each step the start asks whether its session still is the current
-//! one. Every event of a session goes out under the phase lock and only while
-//! that session is current, so no event of it follows its stop. Lock order:
-//! phase, then policy or capture. `LiveChain::stop` waits for a sink call that
-//! may hold the phase lock, so it runs without that lock.
+//! Slow work (the setup check, the load, opening the microphone and the
+//! headphones) runs without a lock. Before the session runs, the start asks
+//! whether it still is the current one. Every event of a session goes out under
+//! the phase lock and only while that session is current, so no event of it
+//! follows its stop. Lock order: chain gate, then phase, then policy, capture or
+//! voice output. `LiveChain::stop` and `LiveChain::record_voice` wait for the
+//! gate, so they run without the phase lock.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+use audio_io::{default_headphones, ListeningOutput};
 use engine_host::live_chain::{
     Caption, ChainEnd, ChainSink, Clock, Engines, Latency, LiveChain, Translation,
     TranslationOutcome,
 };
 use meeting_core::policy::PrivacyPolicy;
 use meeting_core::protocol::SessionStatus;
+use playback::PlayerEvent;
 
 use crate::commands::meeting::{parse_mode, setup_refusal_message};
 use crate::commands::setup::SetupAnswer;
 use crate::commands::start_checks::{failed_checks, refusal, DeviceFacts};
 use crate::events::{
-    BannerEvent, BannerKind, CaptionEvent, LatencyEvent, LatencyTarget, RunState, SessionSink,
-    TargetStatus,
+    BannerEvent, BannerKind, CaptionEvent, LatencyEvent, LatencyTarget, LatencyVoice, RunState,
+    SessionSink, TargetStatus, VoiceEvent, VoiceStatus,
 };
 use crate::ipc::{
     Direction, ErrorCode, IpcError, IpcResult, MeetingHandle, MeetingMode, SetMuteArgs,
@@ -32,8 +35,13 @@ use crate::session::engines::EngineCache;
 use crate::session::machine::Machine;
 use crate::session::model_check::ModelCheck;
 use crate::session::policy::{self, SharedPolicy};
+use crate::session::voice::{self, Lines, PlayerReport, Voice};
 
 const MIC_FAILED: &str = "The microphone could not be opened.";
+const HEADPHONES_FAILED: &str = "The headphone output could not be opened.";
+const HEADPHONES_LOST: &str = "Headphones disconnected. The English voice stopped. \
+                               Reconnect them, press Stop, then Start.";
+const VOICE_STOPPED: &str = "English voice stopped. Captions and translation keep running.";
 const SENTENCE_FAILED: &str = "One sentence could not be recognized.";
 const SOURCE_LOST: &str = "Microphone disconnected. Your outgoing direction is stopped. \
                            Reconnect it, then press Start.";
@@ -49,8 +57,10 @@ enum Phase {
     },
     Running {
         id: String,
-        chain: LiveChain,
+        /// Shared only for a call that has to run without the phase lock.
+        chain: Arc<LiveChain>,
         capture: Box<dyn Capture>,
+        voice: Voice,
     },
 }
 
@@ -95,18 +105,25 @@ impl Shared {
     }
 
     /// The chain of session `id` ended by itself. Runs inside a call of its
-    /// sink, so the chain is dropped here and never stopped.
+    /// sink, so the chain is cancelled here and never stopped.
     fn end(&self, id: &str, end: ChainEnd, events: &dyn SessionSink) {
         let mut phase = self.phase();
         if !phase.is_running(id) {
             return;
         }
         if let Phase::Running {
-            chain, mut capture, ..
+            chain,
+            mut capture,
+            voice,
+            ..
         } = std::mem::take(&mut *phase)
         {
+            // Closes the output: nothing of this session sounds from here on.
+            drop(voice);
             capture.stop();
-            drop(chain);
+            // The player thread may hold the chain for a moment, so dropping
+            // this handle is not enough to end it.
+            chain.cancel();
         }
         if end == ChainEnd::Failed {
             self.engines.forget();
@@ -169,10 +186,16 @@ impl Reservation<'_> {
         error
     }
 
-    /// Start the chain on the open microphone and report `running`.
-    fn run(&self, mut microphone: Microphone, engines: Arc<Engines>) -> IpcResult<MeetingHandle> {
-        // The first events of the chain wait for this lock, so `running` is
-        // sent before them.
+    /// Start the chain on the open microphone and the voice on the open
+    /// headphones, and report `running`.
+    fn run(
+        &self,
+        mut microphone: Microphone,
+        headphones: Box<dyn ListeningOutput>,
+        engines: Arc<Engines>,
+    ) -> IpcResult<MeetingHandle> {
+        // The first events of the chain and of the player wait for this lock,
+        // so `running` is sent before them.
         let mut phase = self.shared.phase();
         if !phase.is_starting(&self.id) {
             drop(phase);
@@ -185,12 +208,24 @@ impl Reservation<'_> {
             events: Arc::clone(&self.events),
         };
         let clock = Arc::clone(&self.shared.clock);
-        match LiveChain::start(microphone.source, engines, clock, Box::new(sink)) {
-            Ok(chain) => {
+        let report = sink.clone();
+        let chain = LiveChain::start(
+            microphone.source,
+            engines,
+            Arc::clone(&clock),
+            Box::new(sink),
+        );
+        let running = chain.ok().and_then(|chain| {
+            let voice = voice::start(headphones, clock, report).ok()?;
+            Some((Arc::new(chain), voice))
+        });
+        match running {
+            Some((chain, voice)) => {
                 *phase = Phase::Running {
                     id: self.id.clone(),
                     chain,
                     capture: microphone.capture,
+                    voice,
                 };
                 policy::record(&self.shared.policy, SessionStatus::Running);
                 self.events.emit_status(RunState::Running);
@@ -198,10 +233,10 @@ impl Reservation<'_> {
                     meeting_id: self.id.clone(),
                 })
             }
-            Err(_) => {
+            None => {
                 drop(phase);
                 microphone.capture.stop();
-                // The chain only fails when a thread cannot start.
+                // The chain and the voice only fail when a thread cannot start.
                 Err(self.refuse(start_failed(PROCESSING_STOPPED)))
             }
         }
@@ -215,7 +250,8 @@ impl Drop for Reservation<'_> {
     }
 }
 
-/// Passes what the chain of one session produces to the webview.
+/// Passes what the chain and the player of one session produce to the webview.
+#[derive(Clone)]
 struct Forward {
     shared: Weak<Shared>,
     id: String,
@@ -232,7 +268,7 @@ impl Forward {
         target_delay_ms: Option<u64>,
     ) -> CaptionEvent {
         CaptionEvent {
-            line_id: format!("line-{line_id}"),
+            line_id: line_name(line_id),
             direction: Direction::Out,
             is_final: true,
             source,
@@ -243,15 +279,105 @@ impl Forward {
         }
     }
 
-    /// Run `send` while this session is the running one.
-    fn while_current(&self, send: impl FnOnce(&dyn SessionSink)) {
+    /// Run `act` under the phase lock while this session is the running one.
+    fn while_running(&self, act: impl FnOnce(&Arc<LiveChain>, &mut Voice, &dyn SessionSink)) {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
-        let phase = shared.phase();
-        if phase.is_running(&self.id) {
-            send(self.events.as_ref());
+        let mut phase = shared.phase();
+        if let Phase::Running {
+            id, chain, voice, ..
+        } = &mut *phase
+        {
+            if *id == self.id {
+                act(chain, voice, self.events.as_ref());
+            }
         }
+    }
+
+    /// Run `send` while this session is the running one.
+    fn while_current(&self, send: impl FnOnce(&dyn SessionSink)) {
+        self.while_running(|_, _, events| send(events));
+    }
+
+    fn warn(events: &dyn SessionSink, message: &str) {
+        events.emit_banner(BannerEvent {
+            kind: BannerKind::Warning,
+            message: message.to_string(),
+        });
+    }
+
+    /// The engine and the player can both stop: a session warns of it once.
+    fn warn_voice_stopped(lines: &mut Lines, events: &dyn SessionSink) {
+        if lines.first_stop_warning() {
+            Self::warn(events, VOICE_STOPPED);
+        }
+    }
+
+    fn tell_not_spoken(lines: &mut Lines, line: u64, events: &dyn SessionSink) {
+        lines.not_spoken(line, || {
+            events.emit_voice(voice_event(line, VoiceStatus::NotSpoken, None));
+        });
+    }
+
+    /// The first sound of a line.
+    fn started(&self, line: u64, delay_ms: u64) {
+        let mut heard = None;
+        self.while_running(|chain, voice, events| {
+            let tell = || {
+                events.emit_voice(voice_event(line, VoiceStatus::Started, Some(delay_ms)));
+            };
+            if voice.lines.started(line, tell) {
+                heard = Some(Arc::clone(chain));
+            }
+        });
+        // Without the phase lock: this call waits for the chain gate, and a sink
+        // call that holds the gate takes the phase lock.
+        if let Some(chain) = heard {
+            chain.record_voice(delay_ms);
+        }
+    }
+
+    fn not_spoken(&self, line: u64) {
+        self.while_running(|_, voice, events| {
+            Self::tell_not_spoken(&mut voice.lines, line, events);
+        });
+    }
+
+    /// The player closed a lost output. Nothing opens another one.
+    fn output_lost(&self) {
+        self.while_running(|chain, voice, events| {
+            chain.voice_off();
+            // The chain reports a line only when it next looks at it, which can
+            // be after a running voice call.
+            for line in voice.lines.lose() {
+                Self::tell_not_spoken(&mut voice.lines, line, events);
+            }
+            Self::warn(events, HEADPHONES_LOST);
+        });
+    }
+}
+
+impl PlayerReport for Forward {
+    fn report(&self, event: PlayerEvent) {
+        match event {
+            PlayerEvent::Started { line, delay_ms } => self.started(line, delay_ms),
+            PlayerEvent::NotSpoken { line } => self.not_spoken(line),
+            PlayerEvent::OutputLost => self.output_lost(),
+        }
+    }
+
+    /// Nothing opens another output, as after a lost one.
+    fn crashed(&self, cut: Option<u64>) {
+        self.while_running(|chain, voice, events| {
+            chain.voice_off();
+            let mut unheard = voice.lines.lose();
+            unheard.extend(cut);
+            for line in unheard {
+                Self::tell_not_spoken(&mut voice.lines, line, events);
+            }
+            Self::warn_voice_stopped(&mut voice.lines, events);
+        });
     }
 }
 
@@ -278,12 +404,16 @@ impl ChainSink for Forward {
                     p50_ms: wire_ms(target.p50_ms),
                     p95_ms: wire_ms(target.p95_ms),
                 }),
+                voice: latency.voice.map(|voice| LatencyVoice {
+                    p50_ms: wire_ms(voice.p50_ms),
+                    p95_ms: wire_ms(voice.p95_ms),
+                }),
             });
         });
     }
 
     fn translation(&mut self, translation: Translation) {
-        self.while_current(|events| {
+        self.while_running(|_, voice, events| {
             let (target, status, delay) = match translation.outcome {
                 TranslationOutcome::Done { text, delay_ms } => {
                     (text, TargetStatus::Done, Some(delay_ms))
@@ -299,24 +429,40 @@ impl ChainSink for Forward {
                 status,
                 delay,
             ));
+            // Under the same lock, so the English text of a line is on the
+            // screen before its voice state.
+            if status == TargetStatus::Done {
+                for &state in voice.lines.translated(translation.line_id) {
+                    events.emit_voice(voice_event(translation.line_id, state, None));
+                }
+            }
         });
     }
 
     fn translation_stopped(&mut self) {
         self.while_current(|events| {
-            events.emit_banner(BannerEvent {
-                kind: BannerKind::Warning,
-                message: "Translation stopped. Captions keep running in Vietnamese.".to_string(),
-            });
+            Self::warn(
+                events,
+                "Translation stopped. Captions keep running in Vietnamese.",
+            );
         });
     }
 
     fn recognition_failed(&mut self) {
-        self.while_current(|events| {
-            events.emit_banner(BannerEvent {
-                kind: BannerKind::Warning,
-                message: SENTENCE_FAILED.to_string(),
-            });
+        self.while_current(|events| Self::warn(events, SENTENCE_FAILED));
+    }
+
+    fn speech(&mut self, line_id: u64, ended_ms: u64, samples: Vec<f32>) {
+        self.while_running(|_, voice, _| voice.speak(line_id, ended_ms, samples));
+    }
+
+    fn speech_failed(&mut self, line_id: u64) {
+        self.not_spoken(line_id);
+    }
+
+    fn voice_stopped(&mut self) {
+        self.while_running(|_, voice, events| {
+            Self::warn_voice_stopped(&mut voice.lines, events);
         });
     }
 
@@ -407,10 +553,17 @@ impl Session {
             .load(&shared.models, shared.machine.as_ref(), &shared.policy)
             .map_err(|why| start.refuse(start_failed(why.message())))?;
         start.check()?;
-        let microphone = mic_config(&answer.devices)
+        let mut microphone = mic_config(&answer.devices)
             .and_then(|config| shared.machine.open_microphone(config).ok())
             .ok_or_else(|| start.refuse(start_failed(MIC_FAILED)))?;
-        start.run(microphone, engines)
+        // The output that the start checks saw, even if the default changed.
+        let headphones = default_headphones(&answer.devices)
+            .and_then(|name| shared.machine.open_headphones(name).ok());
+        let Some(headphones) = headphones else {
+            microphone.capture.stop();
+            return Err(start.refuse(start_failed(HEADPHONES_FAILED)));
+        };
+        start.run(microphone, headphones, engines)
     }
 
     /// Take the one session for a new start.
@@ -440,11 +593,14 @@ impl Session {
                 id,
                 chain,
                 mut capture,
+                voice,
             } => {
                 policy::record(&self.shared.policy, SessionStatus::Stopping);
                 // First, so that no waiting speech is recognized while the
                 // microphone closes.
                 chain.cancel();
+                // The output is closed before this call returns.
+                drop(voice);
                 capture.stop();
                 (id, Some(chain))
             }
@@ -479,6 +635,19 @@ fn start_failed(message: &str) -> IpcError {
     IpcError::new(ErrorCode::StartFailed, message)
 }
 
+/// The id of a caption line, as every event of that line carries it.
+fn line_name(line: u64) -> String {
+    format!("line-{line}")
+}
+
+fn voice_event(line: u64, status: VoiceStatus, delay_ms: Option<u64>) -> VoiceEvent {
+    VoiceEvent {
+        line_id: line_name(line),
+        status,
+        delay_ms: delay_ms.map(wire_ms),
+    }
+}
+
 /// Milliseconds as the events carry them.
 fn wire_ms(milliseconds: u64) -> u32 {
     u32::try_from(milliseconds).unwrap_or(u32::MAX)
@@ -487,7 +656,7 @@ fn wire_ms(milliseconds: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::testing::Rig;
+    use crate::session::testing::{until, ReleaseOnDrop, Rig, VoiceScript, SENTENCE_SAMPLES};
     use std::thread;
 
     #[test]
@@ -518,5 +687,78 @@ mod tests {
         assert_eq!(warnings(), 0, "of another session");
         warn("m1");
         assert_eq!(warnings(), 1, "of the running session");
+    }
+
+    /// The lines with an English text, in the order they got it.
+    fn english_lines(rig: &Rig) -> Vec<String> {
+        rig.events
+            .captions()
+            .into_iter()
+            .filter(|caption| caption.target_status == TargetStatus::Done)
+            .map(|caption| caption.line_id)
+            .collect()
+    }
+
+    #[test]
+    fn a_late_voice_result_never_reaches_the_next_session() {
+        let rig = Rig::new();
+        let _release = ReleaseOnDrop(&rig.fake.voice.hold);
+        rig.fake.voice.script.lock().unwrap().extend([
+            VoiceScript::Sound(vec![0.9; SENTENCE_SAMPLES]),
+            VoiceScript::Sound(vec![0.1; SENTENCE_SAMPLES]),
+        ]);
+        rig.fake.voice.hold.hold();
+        let english = |microphone: usize| {
+            rig.fake.feed(microphone).utterance();
+            until("the English line", || {
+                english_lines(&rig).len() > microphone
+            });
+            english_lines(&rig).remove(microphone)
+        };
+        rig.start().unwrap();
+        let old_line = english(0);
+        rig.fake.voice.hold.wait_for_arrival(1);
+        rig.stop().unwrap();
+        rig.start().unwrap();
+        let new_line = english(1);
+        // The old call returns, then the call of the new session runs.
+        rig.fake.voice.hold.release();
+        let output = rig.fake.headphones(1);
+        until("the new voice", || {
+            output.written().len() >= SENTENCE_SAMPLES
+        });
+        assert_eq!(output.written(), vec![0.1; SENTENCE_SAMPLES]);
+        assert!(rig.fake.headphones(0).written().is_empty());
+        assert_eq!(
+            rig.events.voice_of(&old_line),
+            [(VoiceStatus::Pending, None)]
+        );
+
+        // The chain drops a late result by itself. The shell refuses it too.
+        let mut old = Forward {
+            shared: Arc::downgrade(&rig.session.shared),
+            id: "m1".to_string(),
+            events: Arc::new(rig.events.clone()),
+        };
+        let line: u64 = new_line.strip_prefix("line-").unwrap().parse().unwrap();
+        let before = rig.events.all();
+        old.speech(line + 1_000, 0, vec![0.9; SENTENCE_SAMPLES]);
+        old.speech_failed(line);
+        old.voice_stopped();
+        old.translation(Translation {
+            line_id: line + 1_001,
+            source_text: "text".to_string(),
+            source_delay_ms: 0,
+            outcome: TranslationOutcome::Done {
+                text: "late".to_string(),
+                delay_ms: 0,
+            },
+        });
+        assert_eq!(rig.events.all(), before);
+        // A sound that got through would follow the sentence that plays.
+        output.take_all();
+        let seen = output.looks();
+        until("the player ticks", || output.looks() >= seen + 3);
+        assert_eq!(output.written(), vec![0.1; SENTENCE_SAMPLES]);
     }
 }

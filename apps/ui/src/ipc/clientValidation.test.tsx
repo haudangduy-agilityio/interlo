@@ -45,6 +45,7 @@ describe("the guards accept every wire fixture", () => {
     ["meeting://latency", "events/latency.json"],
     ["meeting://status", "events/status.json"],
     ["meeting://banner", "events/banner.json"],
+    ["meeting://voice", "events/voice.json"],
     ["models://progress", "events/models_progress.json"],
   ] as const)("event %s", (event, file) => {
     expect(EVENT_GUARDS[event](fixture(file))).toBe(true);
@@ -90,6 +91,7 @@ describe("events from the shell are checked", () => {
     ["meeting://latency", { p50Ms: "820", p95Ms: 1 }],
     ["meeting://status", { state: "paused" }],
     ["meeting://banner", { kind: "fatal", message: "x" }],
+    ["meeting://voice", { lineId: "line-7", status: "started", delayMs: null }],
     ["models://progress", { id: "tr", receivedBytes: 1, totalBytes: 2, state: "paused" }],
   ])("drops a malformed %s payload", (event, payload) => {
     const { transport, emit } = fakeTransport(undefined);
@@ -99,6 +101,7 @@ describe("events from the shell are checked", () => {
     client.onLatency(cb);
     client.onStatus(cb);
     client.onModelsProgress(cb);
+    client.onVoice(cb);
     emit(event, payload);
     expect(cb).not.toHaveBeenCalled();
   });

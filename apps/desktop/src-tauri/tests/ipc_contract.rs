@@ -17,8 +17,9 @@ use interlo_desktop::commands::start_checks::{
     failed_checks, AudioFacts, OutputDevice, StartCheck,
 };
 use interlo_desktop::events::{
-    BannerEvent, CaptionEvent, LatencyEvent, LatencyTarget, ModelProgressState,
-    ModelsProgressEvent, StatusEvent, TargetStatus, MODELS_PROGRESS,
+    BannerEvent, CaptionEvent, LatencyEvent, LatencyTarget, LatencyVoice, ModelProgressState,
+    ModelsProgressEvent, StatusEvent, TargetStatus, VoiceEvent, VoiceStatus, MEETING_VOICE,
+    MODELS_PROGRESS,
 };
 use interlo_desktop::ipc::{
     AddNoteArgs, AppSettings, CancelModelDownloadArgs, DownloadModelArgs, ErrorCode, IpcError,
@@ -193,6 +194,49 @@ fn latency_event_round_trips() {
             p95_ms: 1800
         })
     );
+    assert_eq!(
+        event.voice,
+        Some(LatencyVoice {
+            p50_ms: 3100,
+            p95_ms: 5200
+        })
+    );
+    // Before the first sound the key is there and holds null.
+    let silent = serialized(&LatencyEvent {
+        voice: None,
+        ..event
+    });
+    assert_eq!(silent.as_object().unwrap().get("voice"), Some(&Value::Null));
+}
+
+#[test]
+fn voice_event_round_trips() {
+    let event: VoiceEvent = round_trip("events/voice.json");
+    assert_eq!(
+        event,
+        VoiceEvent {
+            line_id: "line-7".to_string(),
+            status: VoiceStatus::Started,
+            delay_ms: Some(3420),
+        }
+    );
+    for (status, wire) in [
+        (VoiceStatus::Pending, "pending"),
+        (VoiceStatus::Started, "started"),
+        (VoiceStatus::NotSpoken, "notSpoken"),
+    ] {
+        let event = VoiceEvent {
+            line_id: "line-1".to_string(),
+            status,
+            delay_ms: None,
+        };
+        // The delay key is always there, also without a delay.
+        assert_eq!(
+            serialized(&event),
+            serde_json::json!({ "lineId": "line-1", "status": wire, "delayMs": null })
+        );
+    }
+    assert_eq!(MEETING_VOICE, "meeting://voice");
 }
 
 #[test]

@@ -12,8 +12,8 @@ use crate::session::machine::Machine;
 use crate::session::model_check::ModelCheck;
 use crate::session::policy::SharedPolicy;
 
-/// The packs containing the speech-recognition and translation engines.
-const SPEECH_PACKS: [&str; 2] = ["asr", "translation"];
+/// The packs of the speech engines: recognition, translation and voice.
+const SPEECH_PACKS: [&str; 3] = ["asr", "translation", "voice"];
 
 /// Why a load gave no engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +112,7 @@ fn load_checked(models: &ModelCheck, machine: &dyn Machine, policy: &SharedPolic
         loaded.vad,
         loaded.recognizer,
         loaded.translator,
+        loaded.synthesizer,
         Arc::clone(policy),
     )
     .map(Arc::new)

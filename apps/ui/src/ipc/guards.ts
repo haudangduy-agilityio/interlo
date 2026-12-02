@@ -12,6 +12,7 @@ import {
   SETUP_ITEM_IDS,
   SETUP_ITEM_STATES,
   UI_LANGUAGES,
+  VOICE_STATUSES,
   type AppSettings,
   type BannerEvent,
   type CaptionEvent,
@@ -24,9 +25,11 @@ import {
   type ModelInfo,
   type ModelsProgressEvent,
   type Note,
+  type Percentiles,
   type SetupItem,
   type SetupStatus,
   type StatusEvent,
+  type VoiceEvent,
 } from "./types";
 
 type Rec = Record<string, unknown>;
@@ -54,12 +57,20 @@ export const isCaptionEvent = (v: unknown): v is CaptionEvent =>
   (v.targetDelayMs === null || isCount(v.targetDelayMs)) &&
   isCount(v.delayMs);
 
+const isPercentiles = (v: unknown): v is Percentiles =>
+  isRecord(v) && isNumber(v.p50Ms) && isNumber(v.p95Ms);
+
 export const isLatencyEvent = (v: unknown): v is LatencyEvent =>
   isRecord(v) &&
-  isNumber(v.p50Ms) &&
-  isNumber(v.p95Ms) &&
-  (v.target === null ||
-    (isRecord(v.target) && isNumber(v.target.p50Ms) && isNumber(v.target.p95Ms)));
+  isPercentiles(v) &&
+  (v.target === null || isPercentiles(v.target)) &&
+  (v.voice === null || isPercentiles(v.voice));
+
+export const isVoiceEvent = (v: unknown): v is VoiceEvent =>
+  isRecord(v) &&
+  isString(v.lineId) &&
+  isOneOf(VOICE_STATUSES, v.status) &&
+  (v.status === "started" ? isCount(v.delayMs) : v.delayMs === null);
 
 export const isStatusEvent = (v: unknown): v is StatusEvent =>
   isRecord(v) && isOneOf(MEETING_RUN_STATES, v.state);
@@ -80,6 +91,7 @@ export const EVENT_GUARDS: { [E in keyof EventMap]: (v: unknown) => v is EventMa
   "meeting://latency": isLatencyEvent,
   "meeting://status": isStatusEvent,
   "meeting://banner": isBannerEvent,
+  "meeting://voice": isVoiceEvent,
   "models://progress": isModelsProgressEvent,
 };
 

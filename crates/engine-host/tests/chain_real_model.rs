@@ -1,22 +1,28 @@
 //! The whole speech chain with the real models and a synthetic speech file.
 //!
 //! The models and the audio stay outside git. `INTERLO_MODELS_DIR` names the
-//! folder that holds `M1-35/vad/vad.onnx`, `M1-35/asr/` and
+//! folder that holds `M1-35/vad/vad.onnx`, `M1-35/asr/`, `M1-35/translation/`,
+//! `SL-03/voice/` (the voice pack with the pinned voice) and
 //! `M1-36/vi_001.wav`. When the variable is not set, each test prints one SKIP
 //! line and passes. When it is set and a file is missing, the test fails and
-//! names the file.
+//! names the file. No test writes into the folder or writes sound to a file.
 
 // Test code: the sink of this file and one test use `unwrap`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use engine_host::live_chain::{
-    Caption, ChainEnd, ChainSink, Engines, FrameSource, Latency, LiveChain, MonotonicClock,
+    Caption, ChainEnd, ChainSink, Clock, Engines, FrameSource, Latency, LiveChain, MonotonicClock,
+    Translation, TranslationOutcome,
 };
-use engine_host::{OnnxRecognizer, OnnxTranslator, OnnxVad, Vad, FRAME_SAMPLES};
-use meeting_core::policy::PrivacyPolicy;
+use engine_host::{
+    Engine, EngineError, OnnxRecognizer, OnnxSynthesizer, OnnxTranslator, OnnxVad, Synthesizer,
+    Vad, FRAME_SAMPLES,
+};
+use meeting_core::policy::{PrivacyPolicy, Provider};
+use meeting_core::protocol::Language;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use tokenizers::normalizers::NFC;
 use tokenizers::{NormalizedString, Normalizer};
@@ -30,6 +36,31 @@ const TAIL_SAMPLES: usize = 16_000;
 const PASS_WORDS: usize = 13;
 /// The longest the chain may take for the sentence in a debug build.
 const WAIT: Duration = Duration::from_secs(180);
+const VOICE_DIR: &str = "SL-03/voice";
+const VOICE_FILES: [&str; 8] = [
+    "config.json",
+    "tokenizer.json",
+    "voices/preset.bin",
+    "text_encoder.onnx",
+    "prefix_step.onnx",
+    "local_frame_decode.onnx",
+    "codec/decode_full.onnx",
+    "codec/decode_shared.data",
+];
+/// Bounds of the spoken length for each word of the English sentence.
+const MIN_MS_PER_WORD: u64 = 150;
+const MAX_MS_PER_WORD: u64 = 1_000;
+/// The level is measured in parts of this length.
+const WINDOW_MS: u64 = 100;
+/// A part with a root mean square above this value is audible.
+const AUDIBLE_RMS: f32 = 0.01;
+/// The tests that load the whole chain run one at a time: two sets of models
+/// need twice the memory.
+static ONE_CHAIN: Mutex<()> = Mutex::new(());
+
+fn one_chain() -> MutexGuard<'static, ()> {
+    ONE_CHAIN.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The models folder from the variable value, or the skip line.
 fn resolve(value: Option<&str>) -> Result<PathBuf, &'static str> {
@@ -168,17 +199,61 @@ impl FrameSource for Stream {
     }
 }
 
+/// The translation test needs no voice, so every sentence stays silent.
+struct NoVoice(Provider);
+
+impl Engine for NoVoice {
+    fn provider(&self) -> &Provider {
+        &self.0
+    }
+}
+
+impl Synthesizer for NoVoice {
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn synthesize(&mut self, _: &str, _: Language) -> Result<Vec<f32>, EngineError> {
+        Err(EngineError::NotImplemented)
+    }
+}
+
+/// One voice result as the sink receives it.
+struct Speech {
+    line_id: u64,
+    /// From the end of speech to the arrival at the sink.
+    ready_ms: u64,
+    samples: Vec<f32>,
+}
+
 #[derive(Default)]
 struct Heard {
     captions: Vec<Caption>,
-    translations: Vec<engine_host::live_chain::Translation>,
+    translations: Vec<Translation>,
     latencies: Vec<Latency>,
     failures: usize,
+    translation_stops: usize,
+    speeches: Vec<Speech>,
+    speech_failures: Vec<u64>,
+    voice_stops: usize,
     ends: Vec<ChainEnd>,
 }
 
+impl Heard {
+    /// A translation has arrived and each English line has its voice answer.
+    fn is_complete(&self) -> bool {
+        let english = self
+            .translations
+            .iter()
+            .filter(|t| matches!(t.outcome, TranslationOutcome::Done { .. }))
+            .count();
+        !self.translations.is_empty() && self.speeches.len() + self.speech_failures.len() >= english
+    }
+}
+
+/// Stands for the output. It shares the clock of its chain.
 #[derive(Clone, Default)]
-struct Sink(Arc<Mutex<Heard>>);
+struct Sink(Arc<Mutex<Heard>>, Arc<MonotonicClock>);
 
 impl ChainSink for Sink {
     fn caption(&mut self, caption: Caption) {
@@ -188,13 +263,34 @@ impl ChainSink for Sink {
     fn latency(&mut self, latency: Latency) {
         self.0.lock().unwrap().latencies.push(latency);
     }
-    fn translation(&mut self, translation: engine_host::live_chain::Translation) {
+
+    fn translation(&mut self, translation: Translation) {
         self.0.lock().unwrap().translations.push(translation);
     }
-    fn translation_stopped(&mut self) {}
+
+    fn translation_stopped(&mut self) {
+        self.0.lock().unwrap().translation_stops += 1;
+    }
 
     fn recognition_failed(&mut self) {
         self.0.lock().unwrap().failures += 1;
+    }
+
+    fn speech(&mut self, line_id: u64, ended_ms: u64, samples: Vec<f32>) {
+        let ready_ms = self.1.now_ms().saturating_sub(ended_ms);
+        self.0.lock().unwrap().speeches.push(Speech {
+            line_id,
+            ready_ms,
+            samples,
+        });
+    }
+
+    fn speech_failed(&mut self, line_id: u64) {
+        self.0.lock().unwrap().speech_failures.push(line_id);
+    }
+
+    fn voice_stopped(&mut self) {
+        self.0.lock().unwrap().voice_stops += 1;
     }
 
     fn ended(&mut self, end: ChainEnd) {
@@ -217,19 +313,20 @@ fn real_model_test_fails_when_a_file_is_missing() {
     );
 }
 
-#[test]
-fn real_chain_translates_the_test_sentence() -> TestResult {
-    let Some(dir) = models_dir() else {
-        return Ok(());
-    };
-    let detector = require(&dir, "M1-35/vad/vad.onnx")?;
+/// Runs the test sentence through the real detector, recognizer and translator
+/// with `voice`, until each English line has its voice answer. Then it stops.
+fn run_sentence(
+    dir: &Path,
+    voice: Box<dyn Synthesizer>,
+) -> Result<Sink, Box<dyn std::error::Error>> {
+    let detector = require(dir, "M1-35/vad/vad.onnx")?;
     for name in [
         "encoder.onnx",
         "decoder.onnx",
         "tokenizer.json",
         "config.json",
     ] {
-        require(&dir, &format!("M1-35/asr/{name}"))?;
+        require(dir, &format!("M1-35/asr/{name}"))?;
     }
     for name in [
         "encoder.onnx",
@@ -237,9 +334,9 @@ fn real_chain_translates_the_test_sentence() -> TestResult {
         "tokenizer.json",
         "config.json",
     ] {
-        require(&dir, &format!("M1-35/translation/{name}"))?;
+        require(dir, &format!("M1-35/translation/{name}"))?;
     }
-    let speech = read_wav(&require(&dir, "M1-36/vi_001.wav")?)?;
+    let speech = read_wav(&require(dir, "M1-36/vi_001.wav")?)?;
     let mut samples = vec![0.0_f32; LEAD_IN_SAMPLES];
     samples.extend_from_slice(&speech);
     samples.extend(std::iter::repeat_n(0.0_f32, TAIL_SAMPLES));
@@ -248,10 +345,12 @@ fn real_chain_translates_the_test_sentence() -> TestResult {
         Box::new(OnnxVad::open(&detector)?),
         Box::new(OnnxRecognizer::open(&dir.join("M1-35/asr"))?),
         Box::new(OnnxTranslator::open(&dir.join("M1-35/translation"))?),
+        voice,
         Arc::new(RwLock::new(PrivacyPolicy::local_only())),
     )?;
     let drained = Arc::new(AtomicU32::new(0));
     let sink = Sink::default();
+    let clock = Arc::clone(&sink.1);
     let chain = LiveChain::start(
         Box::new(Stream {
             samples,
@@ -259,20 +358,24 @@ fn real_chain_translates_the_test_sentence() -> TestResult {
             drained: Arc::clone(&drained),
         }),
         Arc::new(engines),
-        Arc::new(MonotonicClock::default()),
+        clock,
         Box::new(sink.clone()),
     )?;
     let started = Instant::now();
     while drained.load(Ordering::SeqCst) < 2
         || chain.pending_spans() > 0
-        || sink.0.lock().unwrap().translations.is_empty()
+        || !sink.0.lock().unwrap().is_complete()
     {
         assert!(started.elapsed() < WAIT, "the chain did not finish");
         std::thread::sleep(Duration::from_millis(20));
     }
     chain.stop();
+    Ok(sink)
+}
 
-    let heard = sink.0.lock().unwrap();
+/// Checks for one caption with the words of the sentence and one English line
+/// for it. Gives the line number and the English text.
+fn check_text(heard: &Heard) -> Result<(u64, &str), Box<dyn std::error::Error>> {
     assert_eq!((heard.failures, heard.ends.as_slice()), (0, &[][..]));
     for caption in &heard.captions {
         println!("caption delay: {} ms", caption.delay_ms);
@@ -295,12 +398,25 @@ fn real_chain_translates_the_test_sentence() -> TestResult {
     assert_eq!(translation.line_id, caption.line_id);
     assert_eq!(translation.source_delay_ms, caption.delay_ms);
     let (text, delay_ms) = match &translation.outcome {
-        engine_host::live_chain::TranslationOutcome::Done { text, delay_ms } => (text, delay_ms),
+        TranslationOutcome::Done { text, delay_ms } => (text, delay_ms),
         _ => return Err("translation did not complete".into()),
     };
     assert!(!text.trim().is_empty(), "translation text is empty");
     assert!(*delay_ms >= caption.delay_ms);
     println!("translation delay: {delay_ms} ms");
+    Ok((caption.line_id, text))
+}
+
+#[test]
+fn real_chain_translates_the_test_sentence() -> TestResult {
+    let Some(dir) = models_dir() else {
+        return Ok(());
+    };
+    let _one = one_chain();
+    let sink = run_sentence(&dir, Box::new(NoVoice(Provider::local("no-voice"))))?;
+
+    let heard = sink.0.lock().unwrap();
+    check_text(&heard)?;
     let latency = heard.latencies.last().expect("latency report");
     let target = latency.target.expect("target latency report");
     println!(
@@ -310,10 +426,80 @@ fn real_chain_translates_the_test_sentence() -> TestResult {
     Ok(())
 }
 
+/// The number of parts of the sound, and how many of them are audible.
+fn audible_parts(samples: &[f32], part: usize) -> (usize, usize) {
+    let audible = samples
+        .chunks(part)
+        .filter(|chunk| {
+            let squares: f32 = chunk.iter().map(|s| s * s).sum();
+            (squares / chunk.len() as f32).sqrt() > AUDIBLE_RMS
+        })
+        .count();
+    (samples.chunks(part).len(), audible)
+}
+
+#[test]
+fn real_chain_speaks_the_test_sentence() -> TestResult {
+    let Some(dir) = models_dir() else {
+        return Ok(());
+    };
+    for name in VOICE_FILES {
+        require(&dir, &format!("{VOICE_DIR}/{name}"))?;
+    }
+    let _one = one_chain();
+    let voice = OnnxSynthesizer::open(&dir.join(VOICE_DIR))?;
+    let rate = u64::from(voice.sample_rate());
+    let sink = run_sentence(&dir, Box::new(voice))?;
+
+    let heard = sink.0.lock().unwrap();
+    let (line_id, english) = check_text(&heard)?;
+    assert_eq!(
+        (
+            heard.translation_stops,
+            heard.voice_stops,
+            heard.speech_failures.as_slice()
+        ),
+        (0, 0, &[][..]),
+        "translation stops, voice stops, lines not spoken"
+    );
+    assert_eq!(heard.speeches.len(), 1, "expected one voice result");
+    let speech = &heard.speeches[0];
+    assert_eq!(speech.line_id, line_id, "the voice is for another line");
+    assert!(!speech.samples.is_empty(), "the voice is empty");
+    assert!(speech.samples.iter().all(|s| s.is_finite()));
+
+    let english_words = english.split_whitespace().count() as u64;
+    let length_ms = speech.samples.len() as u64 * 1_000 / rate;
+    let peak = speech
+        .samples
+        .iter()
+        .fold(0.0_f32, |max, s| max.max(s.abs()));
+    let (parts, audible) = audible_parts(&speech.samples, (rate * WINDOW_MS / 1_000) as usize);
+    println!(
+        "voice ready: {} ms after the end of speech",
+        speech.ready_ms
+    );
+    println!(
+        "voice audio: {} samples at {rate} Hz, {length_ms} ms for {english_words} English words",
+        speech.samples.len()
+    );
+    println!("voice level: peak {peak:.3}, {audible} of {parts} parts audible");
+    let plausible = english_words * MIN_MS_PER_WORD..=english_words * MAX_MS_PER_WORD;
+    assert!(
+        plausible.contains(&length_ms),
+        "{length_ms} ms of voice for {english_words} words"
+    );
+    assert!(
+        audible * 3 >= parts,
+        "the voice is silent: {audible} of {parts} parts audible"
+    );
+    Ok(())
+}
+
 /// Frames of the padded stream that end inside the speech.
 const MID_SPEECH_FRAMES: usize = 80;
 
-fn answers(vad: &mut dyn Vad, samples: &[f32]) -> Result<Vec<bool>, engine_host::EngineError> {
+fn answers(vad: &mut dyn Vad, samples: &[f32]) -> Result<Vec<bool>, EngineError> {
     samples
         .as_chunks::<FRAME_SAMPLES>()
         .0

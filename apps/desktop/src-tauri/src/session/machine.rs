@@ -3,9 +3,12 @@
 use std::path::Path;
 
 use audio_io::mic::SystemBackend;
-use audio_io::{MicCapture, MicConfig};
-use engine_host::traits::{Recognizer, Translator, Vad};
-use engine_host::{EngineError, OnnxRecognizer, OnnxTranslator, OnnxVad};
+use audio_io::{
+    HeadphoneOpenError, HeadphoneOutput, ListeningOutput, MicCapture, MicConfig,
+    SystemOutputBackend,
+};
+use engine_host::traits::{Recognizer, Synthesizer, Translator, Vad};
+use engine_host::{EngineError, OnnxRecognizer, OnnxSynthesizer, OnnxTranslator, OnnxVad};
 
 use crate::commands::setup::{SetupAnswer, SetupCheck};
 use crate::session::capture::{self, Microphone, OpenFailed};
@@ -15,6 +18,7 @@ pub struct LoadedEngines {
     pub vad: Box<dyn Vad>,
     pub recognizer: Box<dyn Recognizer>,
     pub translator: Box<dyn Translator>,
+    pub synthesizer: Box<dyn Synthesizer>,
 }
 
 /// The parts of the computer that a session uses.
@@ -28,6 +32,9 @@ pub trait Machine: Send + Sync {
 
     /// Open the microphone of `config` and start to capture.
     fn open_microphone(&self, config: MicConfig) -> Result<Microphone, OpenFailed>;
+
+    /// Open the output device that has exactly this name as the headphones.
+    fn open_headphones(&self, name: &str) -> Result<Box<dyn ListeningOutput>, HeadphoneOpenError>;
 }
 
 /// This computer.
@@ -47,10 +54,16 @@ impl Machine for ThisMac {
             vad: Box::new(OnnxVad::open(&speech.join("vad/vad.onnx"))?),
             recognizer: Box::new(OnnxRecognizer::open(&speech)?),
             translator: Box::new(OnnxTranslator::open(&folder.join("translation"))?),
+            synthesizer: Box::new(OnnxSynthesizer::open(&folder.join("voice"))?),
         })
     }
 
     fn open_microphone(&self, config: MicConfig) -> Result<Microphone, OpenFailed> {
         capture::open(MicCapture::new(config, Box::new(SystemBackend::new())))
+    }
+
+    fn open_headphones(&self, name: &str) -> Result<Box<dyn ListeningOutput>, HeadphoneOpenError> {
+        let output = HeadphoneOutput::open(name, &mut SystemOutputBackend::new())?;
+        Ok(Box::new(output))
     }
 }

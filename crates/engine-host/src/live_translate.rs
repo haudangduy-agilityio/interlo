@@ -7,6 +7,7 @@ use crate::error::EngineError;
 use crate::live_chain::{
     lock, read, ChainEnd, Clock, Engines, Shared, Translation, TranslationOutcome,
 };
+use crate::live_voice::VoiceJob;
 use meeting_core::protocol::Language;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
@@ -98,7 +99,15 @@ fn translate_job(
 }
 
 fn send_outcome(shared: &Shared, job: TranslationJob, answer: Answer) {
-    shared.send(|sink| {
+    let spoken = match &answer.outcome {
+        TranslationOutcome::Done { text, .. } => Some(VoiceJob {
+            line_id: job.line_id,
+            text: text.clone(),
+            ended_ms: job.ended_ms,
+        }),
+        _ => None,
+    };
+    let sent = shared.send(|sink| {
         if answer.stopped_now {
             sink.translation_stopped();
         }
@@ -116,6 +125,10 @@ fn send_outcome(shared: &Shared, job: TranslationJob, answer: Answer) {
             sink.latency(lock(&shared.latency).add_target(delay_ms));
         }
     });
+    // Queued after the send: no voice result comes before its English line.
+    if let (true, Some(spoken)) = (sent, spoken) {
+        shared.voices.push(spoken, &shared.closed);
+    }
 }
 
 pub(super) fn run(

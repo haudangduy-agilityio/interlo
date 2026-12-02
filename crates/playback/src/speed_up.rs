@@ -5,6 +5,8 @@
 
 use crate::queue::MAX_SPEED_FACTOR;
 use std::num::{NonZeroU16, NonZeroU32};
+use std::ops::Range;
+use wsola::TimeStretch;
 
 /// Input shorter than this is not sped up.
 pub const MIN_SPEED_UP_MS: u32 = 100;
@@ -23,6 +25,8 @@ const KEEP_FROM_MS: u32 = 6;
 const KEEP_TO_MS: u32 = 15;
 /// The engines give mono samples.
 const MONO: NonZeroU16 = NonZeroU16::MIN;
+/// Blocks per step when the rest of a job is done at once.
+const FINISH_BLOCKS: usize = 64;
 
 /// Returns `samples` (one channel) played `speed` times faster at the same
 /// pitch. A speed above `MAX_SPEED_FACTOR` counts as that factor.
@@ -34,36 +38,96 @@ const MONO: NonZeroU16 = NonZeroU16::MIN;
 ///
 /// It works on the whole segment at once, and its time grows with the length and
 /// with the square of the sample rate: compute the result before the segment is
-/// due. At a speed of 1.0 or less it only copies the samples, so a caller has no
-/// need to call it then.
+/// due, or in steps with `SpeedUpJob`. At a speed of 1.0 or less it only copies
+/// the samples, so a caller has no need to call it then.
 pub fn speed_up(samples: &[f32], sample_rate: u32, speed: f32) -> Vec<f32> {
-    try_speed_up(samples, sample_rate, speed).unwrap_or_else(|| samples.to_vec())
+    SpeedUpJob::new(samples, sample_rate, speed)
+        .and_then(SpeedUpJob::finish)
+        .unwrap_or_else(|| samples.to_vec())
 }
 
-/// `None` when the samples must stay as they are.
-fn try_speed_up(samples: &[f32], sample_rate: u32, speed: f32) -> Option<Vec<f32>> {
-    let rate = NonZeroU32::new(sample_rate)?;
-    let too_short = samples.len() < samples_in(MIN_SPEED_UP_MS, rate);
-    if speed.is_nan() || speed <= 1.0 || too_short {
-        return None;
+/// The speed-up of one segment in steps, so a caller can spread its time.
+pub(crate) struct SpeedUpJob {
+    /// `None` once the time stretch gave all its output.
+    stretch: Option<TimeStretch>,
+    /// All output so far; only the kept part once `stretch` is gone.
+    output: Vec<f32>,
+    /// The part of the whole output that is the result.
+    keep: Range<usize>,
+}
+
+impl SpeedUpJob {
+    /// `None` when the samples must stay as they are, for the reasons that
+    /// `speed_up` names. It copies the samples and does no stretching yet.
+    pub(crate) fn new(samples: &[f32], sample_rate: u32, speed: f32) -> Option<Self> {
+        let rate = NonZeroU32::new(sample_rate)?;
+        let too_short = samples.len() < samples_in(MIN_SPEED_UP_MS, rate);
+        if speed.is_nan() || speed <= 1.0 || too_short {
+            return None;
+        }
+        let speed = speed.min(MAX_SPEED_FACTOR);
+
+        let pad = samples_in(PAD_MS, rate);
+        let padded_len = samples.len() + 2 * pad;
+        let mut padded = Vec::with_capacity(padded_len);
+        padded.resize(pad, 0.0);
+        padded.extend_from_slice(samples);
+        padded.resize(padded_len, 0.0);
+        let mut stretch = TimeStretch::new(rate, MONO).ok()?;
+        stretch.set_tempo(speed);
+        stretch.push(&padded);
+        // All input is there, so the steps give what one call would give.
+        stretch.set_draining();
+
+        let position_after_stretch = |len: usize| (len as f64 / f64::from(speed)).round() as usize;
+        // Never later than one padding length into the output: at a speed near
+        // 1.0 the plain place plus `KEEP_FROM_MS` comes after the first place
+        // where the time stretch can put input.
+        let from = (position_after_stretch(pad) + samples_in(KEEP_FROM_MS, rate)).min(pad);
+        let to = position_after_stretch(pad + samples.len()) + samples_in(KEEP_TO_MS, rate);
+        Some(Self {
+            stretch: Some(stretch),
+            output: Vec::new(),
+            keep: from..to,
+        })
     }
-    let speed = speed.min(MAX_SPEED_FACTOR);
 
-    let pad = samples_in(PAD_MS, rate);
-    let padded_len = samples.len() + 2 * pad;
-    let mut padded = Vec::with_capacity(padded_len);
-    padded.resize(pad, 0.0);
-    padded.extend_from_slice(samples);
-    padded.resize(padded_len, 0.0);
-    let output = wsola::stretch(&padded, rate, MONO, speed).ok()?;
+    /// Makes at most `blocks` (1 or more) blocks of output, each 15 ms long.
+    /// True once all output is made.
+    pub(crate) fn advance(&mut self, blocks: usize) -> bool {
+        let Some(stretch) = self.stretch.as_mut() else {
+            return true;
+        };
+        let made = self.output.len();
+        let room = blocks.saturating_mul(stretch.min_output_buff_size());
+        self.output.resize(made + room, 0.0);
+        // The time stretch reports that nothing is left as an error.
+        let written = stretch.pull(&mut self.output[made..]).unwrap_or(0);
+        self.output.truncate(made + written);
+        if written > 0 {
+            return false;
+        }
+        self.stretch = None;
+        if self.output.get(self.keep.clone()).is_some() {
+            self.output.truncate(self.keep.end);
+            self.output.drain(..self.keep.start);
+        } else {
+            self.output.clear();
+        }
+        true
+    }
 
-    let position_after_stretch = |len: usize| (len as f64 / f64::from(speed)).round() as usize;
-    // Never later than one padding length into the output: at a speed near 1.0
-    // the plain place plus `KEEP_FROM_MS` comes after the first place where the
-    // time stretch can put input.
-    let from = (position_after_stretch(pad) + samples_in(KEEP_FROM_MS, rate)).min(pad);
-    let to = position_after_stretch(pad + samples.len()) + samples_in(KEEP_TO_MS, rate);
-    output.get(from..to).map(<[f32]>::to_vec)
+    /// Does the steps that are left and returns the result. `None` when the
+    /// time stretch returned less than the kept part.
+    pub(crate) fn finish(mut self) -> Option<Vec<f32>> {
+        while !self.advance(FINISH_BLOCKS) {}
+        (!self.output.is_empty()).then_some(self.output)
+    }
+
+    /// Samples the job holds now: input not yet used and output.
+    pub(crate) fn held_samples(&self) -> usize {
+        self.stretch.as_ref().map_or(0, TimeStretch::buffered) + self.output.len()
+    }
 }
 
 /// How many samples `ms` milliseconds hold at `rate`, rounded down.
@@ -208,6 +272,98 @@ mod tests {
 
         let output = speed_up(&one_second[..1_600], 16_000, MAX_SPEED_FACTOR);
         assert!(output.len() < 1_600, "{} samples", output.len());
+    }
+
+    /// Noise that repeats from run to run: a lost, doubled or moved sample
+    /// changes the result.
+    fn noise(len: usize) -> Vec<f32> {
+        let mut seed = 0x2545_f491_u32;
+        (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as f32 / u32::MAX as f32 - 0.5
+            })
+            .collect()
+    }
+
+    /// The reference: the same padding and cut around the one-call function of
+    /// the time stretch.
+    fn through_the_one_call_stretch(input: &[f32], sample_rate: u32, speed: f32) -> Vec<f32> {
+        let Some(rate) = NonZeroU32::new(sample_rate) else {
+            return input.to_vec();
+        };
+        if speed <= 1.0 || input.len() < samples_in(MIN_SPEED_UP_MS, rate) {
+            return input.to_vec();
+        }
+        let speed = speed.min(MAX_SPEED_FACTOR);
+        let pad = samples_in(PAD_MS, rate);
+        let mut padded = vec![0.0; pad];
+        padded.extend_from_slice(input);
+        padded.resize(input.len() + 2 * pad, 0.0);
+        let output = wsola::stretch(&padded, rate, MONO, speed).unwrap();
+        let after = |len: usize| (len as f64 / f64::from(speed)).round() as usize;
+        let from = (after(pad) + samples_in(KEEP_FROM_MS, rate)).min(pad);
+        let to = after(pad + input.len()) + samples_in(KEEP_TO_MS, rate);
+        output[from..to].to_vec()
+    }
+
+    fn in_steps(input: &[f32], sample_rate: u32, speed: f32, blocks: usize) -> Vec<f32> {
+        let Some(mut job) = SpeedUpJob::new(input, sample_rate, speed) else {
+            return input.to_vec();
+        };
+        while !job.advance(blocks) {}
+        job.finish().unwrap_or_else(|| input.to_vec())
+    }
+
+    #[test]
+    fn the_stepwise_speed_up_gives_the_samples_of_the_one_call_form() {
+        let mut cases = Vec::new();
+        for rate in [16_000_u32, 44_100, 48_000] {
+            let shortest = rate as usize / 10;
+            for len in [0, shortest - 1, shortest, rate as usize / 3 + 7] {
+                for speed in [1.0, 1.02, MAX_SPEED_FACTOR, 2.0] {
+                    cases.push((rate, len, speed));
+                }
+            }
+        }
+        // Long enough that the time stretch drops input it has used.
+        cases.push((48_000, 80_001, MAX_SPEED_FACTOR));
+        cases.push((0, 4_000, MAX_SPEED_FACTOR));
+
+        for (rate, len, speed) in cases {
+            let input = noise(len);
+            let expected = through_the_one_call_stretch(&input, rate, speed);
+            let case = format!("{rate} Hz, {len} samples, speed {speed}");
+            assert!(speed_up(&input, rate, speed) == expected, "{case}");
+            for blocks in [1, 3, 8, 10_000] {
+                let output = in_steps(&input, rate, speed, blocks);
+                assert!(output == expected, "{case}, {blocks} blocks per step");
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_makes_a_bounded_amount_of_output() {
+        let input = noise(48_000);
+        let mut job = SpeedUpJob::new(&input, 48_000, MAX_SPEED_FACTOR).unwrap();
+
+        // One block is 15 ms of output: 720 samples at 48 000 Hz.
+        assert!(!job.advance(2));
+        assert_eq!(job.output.len(), 1_440);
+
+        let mut steps = 1;
+        while !job.advance(2) {
+            steps += 1;
+        }
+        // About 51 000 samples of output in steps of 1 440.
+        assert!(steps >= 30, "{steps} steps");
+        // Once done, only the result is kept, and more steps change nothing.
+        let result_len = speed_up(&input, 48_000, MAX_SPEED_FACTOR).len();
+        assert_eq!(job.held_samples(), result_len);
+        assert!(job.advance(2));
+        assert_eq!(job.held_samples(), result_len);
     }
 
     #[test]

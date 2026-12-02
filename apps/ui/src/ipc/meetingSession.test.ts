@@ -271,6 +271,37 @@ describe("sessionReducer caption cap", () => {
   });
 });
 
+describe("sessionReducer voice states", () => {
+  const voice = (state: SessionState, lineId: string, status: "pending" | "notSpoken") =>
+    sessionReducer(state, { type: "voice", event: { lineId, status, delayMs: null } });
+
+  it("a voice change keeps every other row, and a change that does nothing keeps the state", () => {
+    let state = running;
+    for (const lineId of ["a", "b", "c"])
+      state = sessionReducer(state, {
+        type: "caption",
+        event: { ...partial, lineId, isFinal: true, target: "Hello", targetStatus: "done" },
+        nowMs: 2000,
+      });
+    state = sessionReducer(state, {
+      type: "voice",
+      event: { lineId: "b", status: "started", delayMs: 3420 },
+    });
+
+    const waiting = voice(state, "a", "pending");
+    expect(waiting.captions[0].voice).toEqual({ status: "pending" });
+    expect(waiting.captions[1]).toBe(state.captions[1]);
+    expect(waiting.captions[2]).toBe(state.captions[2]);
+    expect(voice(waiting, "a", "pending")).toBe(waiting);
+    expect(voice(waiting, "unknown", "notSpoken")).toBe(waiting);
+
+    const ended = sessionReducer(waiting, { type: "status", state: "idle" });
+    expect(ended.captions[0].voice).toEqual({ status: "notSpoken" });
+    expect(ended.captions[1]).toBe(waiting.captions[1]);
+    expect(ended.captions[2]).toBe(waiting.captions[2]);
+  });
+});
+
 describe("sessionReducer late update for an evicted line", () => {
   const event = (n: number, source = `Line ${n}`): CaptionEvent => ({
     lineId: `l${n}`,

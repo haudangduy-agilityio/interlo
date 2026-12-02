@@ -77,9 +77,12 @@ section in one terminal window.
 ## Developer build with local models
 
 The feature `dev-models` makes the app read a model folder from the environment, so
-that Start on the Live screen shows captions from the microphone before the model
-download exists. A default build reads no folder. The folder holds `<pack>/<file>`
-as the model table names them.
+that Start on the Live screen shows Vietnamese captions and English lines from the
+microphone, and speaks the English in the headphones, before the model download
+exists. A default build reads no folder. The folder holds `<pack>/<file>` as the
+model table names them; Start checks and loads the packs `asr`, `translation` and
+`voice`. Before Start, choose headphones as the sound output of the Mac and tick
+`I use headphones` (ADR 0025).
 
 1. Build the bundle. `--config` turns the bundle on for this one build.
 
