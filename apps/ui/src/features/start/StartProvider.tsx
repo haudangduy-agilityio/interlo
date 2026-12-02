@@ -17,7 +17,7 @@ import type { MeetingMode, SetupStatus } from "../../ipc/types";
 import { useT } from "../../shared/i18n";
 import { Dialog } from "../../shared/ui";
 import { StartPanelBody } from "./StartPanel";
-import { toStartArgs, useStartForm } from "./startForm";
+import { headphonesDetected, toStartArgs, useStartForm } from "./startForm";
 
 interface StartApi {
   /**
@@ -82,7 +82,7 @@ export function StartProvider({ children }: { children: ReactNode }) {
       }
       clearStartFailure();
       setMode(chosen);
-      begin();
+      begin(headphonesDetected(status));
     },
     [setup, refresh, toast, t, dispatch, clearStartFailure, begin],
   );

@@ -2,6 +2,7 @@
 import { screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { sampleModels } from "../ipc/mockTransport";
+import { ensureChecked } from "../shared/testing/flows";
 import { renderApp, type RenderAppOptions } from "../shared/testing/renderApp";
 
 // M1-51 shell: sidebar (AC-12 to AC-14, AC-32), top bar (AC-15 to AC-19, AC-35, AC-36).
@@ -22,10 +23,8 @@ async function fillStartDialog(user: User) {
     within(dialog).getByRole("combobox", { name: "Meeting app" }),
     "browser",
   );
-  await user.click(within(dialog).getByRole("checkbox", { name: "I use headphones" }));
-  await user.click(
-    within(dialog).getByRole("checkbox", { name: "My meeting app microphone is set to Interlo" }),
-  );
+  await ensureChecked(user, dialog, "I use headphones");
+  await ensureChecked(user, dialog, "My meeting app microphone is set to Interlo");
   await user.click(within(dialog).getByRole("button", { name: "Start now" }));
 }
 

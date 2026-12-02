@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import type { MeetingMode, StartMeetingArgs } from "../../ipc/types";
+import type { MeetingMode, SetupStatus, StartMeetingArgs } from "../../ipc/types";
 import type { MessageKey } from "../../shared/i18n";
 
 /** Generic names. The ids are what `start_meeting` sends as `meetingAppId`. */
@@ -22,6 +22,15 @@ const EMPTY_FORM: StartForm = {
   meetingMicConfirmed: false,
 };
 
+/**
+ * True when the setup report found headphones on the default output. Only this answer is
+ * pre-filled: the shell can see the output device, but it cannot see the meeting app's own
+ * microphone setting, so that answer always starts empty.
+ */
+export function headphonesDetected(status: SetupStatus): boolean {
+  return status.items.some((i) => i.id === "phones" && i.state === "ok");
+}
+
 export function toStartArgs(mode: MeetingMode, form: StartForm): StartMeetingArgs {
   return {
     mode,
@@ -36,8 +45,11 @@ export function toStartArgs(mode: MeetingMode, form: StartForm): StartMeetingArg
 export interface StartFormApi {
   open: boolean;
   form: StartForm;
-  /** Open the panel with empty answers: the owner confirms again at every Start. */
-  begin(): void;
+  /**
+   * Open the panel with fresh answers: the owner confirms again at every Start. The headphones
+   * answer starts ticked only when headphones were detected; the meeting microphone never does.
+   */
+  begin(detected?: boolean): void;
   close(): void;
   change(patch: Partial<StartForm>): void;
 }
@@ -46,8 +58,8 @@ export interface StartFormApi {
 export function useStartForm(): StartFormApi {
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState<StartForm>(EMPTY_FORM);
-  const begin = useCallback(() => {
-    setForm(EMPTY_FORM);
+  const begin = useCallback((detected = false) => {
+    setForm({ ...EMPTY_FORM, headphonesConfirmed: detected });
     setOpen(true);
   }, []);
   const close = useCallback(() => setOpen(false), []);

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useAppState, useToast } from "../../app/AppState";
+import { useSetupStatus } from "../../app/SetupStatusProvider";
 import { useClient } from "../../ipc/ClientProvider";
 import { toUiError } from "../../ipc/errors";
 import { isPaused } from "../../ipc/meetingSession";
@@ -7,7 +8,7 @@ import { useSession } from "../../ipc/SessionProvider";
 import type { Direction, MeetingMode } from "../../ipc/types";
 import { useT } from "../../shared/i18n";
 import { useActionFailure } from "../../shared/useActionFailure";
-import { StartPanel, toStartArgs, useStartForm } from "../start";
+import { StartPanel, headphonesDetected, toStartArgs, useStartForm } from "../start";
 import { LiveView } from "./LiveView";
 
 export function LiveScreen() {
@@ -20,6 +21,7 @@ export function LiveScreen() {
   const [mode, setMode] = useState<MeetingMode>("both");
   const { banner, fail, clear } = useActionFailure();
   const startForm = useStartForm();
+  const { state: setup } = useSetupStatus();
 
   const setupBlocked = session.startFailure?.kind === "setup-incomplete";
   const settingsOpen = app.settingsOpen;
@@ -83,7 +85,7 @@ export function LiveScreen() {
           />
         ) : null
       }
-      onStart={startForm.begin}
+      onStart={() => startForm.begin(setup.status === "done" && headphonesDetected(setup.data))}
       onStop={() => run(stop)}
       onToggleMute={(direction: Direction) => {
         const muted = direction === "out" ? session.mutedOut : session.mutedIn;

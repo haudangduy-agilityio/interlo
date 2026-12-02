@@ -3,6 +3,7 @@ import { act, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { sampleModels } from "../../ipc/mockTransport";
 import { createManualClock } from "../../shared/testing/manualClock";
+import { ensureChecked } from "../../shared/testing/flows";
 import { renderApp, type RenderAppOptions } from "../../shared/testing/renderApp";
 
 const readyModels = () => sampleModels().map((m) => ({ ...m, state: "ok" as const }));
@@ -10,6 +11,8 @@ const ready = (options: RenderAppOptions = {}): RenderAppOptions => ({
   models: readyModels(),
   ...options,
 });
+/** No headphones on the default output: the owner has to confirm them by hand. */
+const noPhones = (): RenderAppOptions => ready({ devices: { phones: "missing" } });
 
 const PANEL = "Before you start";
 const HEADPHONES = "I use headphones";
@@ -37,7 +40,7 @@ async function openPanelOnLive(options: RenderAppOptions = {}) {
 
 describe("Before you start panel on Live", () => {
   it("opens when Start is pressed, with a meeting app list and two confirmations", async () => {
-    const { panel } = await openPanelOnLive(ready());
+    const { panel } = await openPanelOnLive(noPhones());
 
     const select = within(panel).getByRole("combobox", { name: "Meeting app" });
     const options = within(select)
@@ -72,8 +75,8 @@ describe("Before you start panel on Live", () => {
       within(panel).getByRole("combobox", { name: "Meeting app" }),
       "desktop",
     );
-    await user.click(within(panel).getByRole("checkbox", { name: HEADPHONES }));
-    await user.click(within(panel).getByRole("checkbox", { name: MEETING_MIC }));
+    await ensureChecked(user, panel, HEADPHONES);
+    await ensureChecked(user, panel, MEETING_MIC);
     await user.click(within(panel).getByRole("button", { name: "Start now" }));
 
     await screen.findByText("Starting meeting…");
@@ -97,7 +100,7 @@ describe("Before you start panel on Live", () => {
   });
 
   it("START_CHECK_FAILED shows the failed checks as fix steps and keeps the panel and choices", async () => {
-    const { user, panel } = await openPanelOnLive(ready());
+    const { user, panel } = await openPanelOnLive(noPhones());
     await user.click(within(panel).getByRole("checkbox", { name: MEETING_MIC }));
     await user.click(within(panel).getByRole("button", { name: "Start now" }));
 
@@ -123,7 +126,7 @@ describe("Before you start panel on Live", () => {
   });
 
   it("starts once the owner has done the fix steps", async () => {
-    const { user, panel } = await openPanelOnLive(ready());
+    const { user, panel } = await openPanelOnLive(noPhones());
     await user.click(within(panel).getByRole("button", { name: "Start now" }));
     await screen.findByRole("alert");
 
@@ -162,8 +165,8 @@ describe("Before you start dialog from Home and the top bar", () => {
       within(panel).getByRole("combobox", { name: "Meeting app" }),
       "browser",
     );
-    await user.click(within(panel).getByRole("checkbox", { name: HEADPHONES }));
-    await user.click(within(panel).getByRole("checkbox", { name: MEETING_MIC }));
+    await ensureChecked(user, panel, HEADPHONES);
+    await ensureChecked(user, panel, MEETING_MIC);
     await user.click(within(panel).getByRole("button", { name: "Start now" }));
 
     expect(await screen.findByRole("heading", { name: "Live meeting" })).toBeTruthy();
@@ -184,7 +187,7 @@ describe("Before you start dialog from Home and the top bar", () => {
   });
 
   it("shows START_CHECK_FAILED inside the dialog and stays on Home", async () => {
-    const { user } = renderApp({ screen: "home", ...ready() });
+    const { user } = renderApp({ screen: "home", ...noPhones() });
     await user.click(await topBarStart());
     const panel = await screen.findByRole("dialog", { name: PANEL });
     await user.click(within(panel).getByRole("button", { name: "Start now" }));
@@ -230,8 +233,8 @@ describe("10-minute reminder on Live", () => {
       within(panel).getByRole("combobox", { name: "Meeting app" }),
       "browser",
     );
-    await app.user.click(within(panel).getByRole("checkbox", { name: HEADPHONES }));
-    await app.user.click(within(panel).getByRole("checkbox", { name: MEETING_MIC }));
+    await ensureChecked(app.user, panel, HEADPHONES);
+    await ensureChecked(app.user, panel, MEETING_MIC);
     await app.user.click(within(panel).getByRole("button", { name: "Start now" }));
     await screen.findByText("Starting meeting…");
     await app.emit("meeting://status", { state: "running" });
@@ -270,5 +273,74 @@ describe("10-minute reminder on Live", () => {
     await user.click(screen.getByRole("button", { name: "Stop meeting" }));
     await liveStart();
     expect(screen.queryByText(REMINDER)).toBeNull();
+  });
+});
+
+describe("Headphones answer is pre-filled from the detected output", () => {
+  const checked = (panel: HTMLElement, name: string) =>
+    (within(panel).getByRole("checkbox", { name }) as HTMLInputElement).checked;
+
+  it("ticks headphones when the setup report finds headphones, and never ticks the meeting microphone", async () => {
+    const { panel } = await openPanelOnLive(ready({ devices: { phones: "ok" } }));
+    expect(checked(panel, HEADPHONES)).toBe(true);
+    expect(checked(panel, MEETING_MIC)).toBe(false);
+  });
+
+  it("leaves headphones unticked when no headphones are detected", async () => {
+    const { panel } = await openPanelOnLive(ready({ devices: { phones: "missing" } }));
+    expect(checked(panel, HEADPHONES)).toBe(false);
+    expect(checked(panel, MEETING_MIC)).toBe(false);
+  });
+
+  it("fills the answer again at every Start, even after the owner cleared it", async () => {
+    const { user, panel } = await openPanelOnLive(ready({ devices: { phones: "ok" } }));
+    await user.click(within(panel).getByRole("checkbox", { name: HEADPHONES }));
+    expect(checked(panel, HEADPHONES)).toBe(false);
+    await user.click(within(panel).getByRole("button", { name: "Cancel" }));
+
+    await user.click(await liveStart());
+    const again = await screen.findByRole("region", { name: PANEL });
+    expect(checked(again, HEADPHONES)).toBe(true);
+  });
+
+  it("sends the pre-filled headphones answer without a click", async () => {
+    const { user, panel, transport } = await openPanelOnLive(ready({ devices: { phones: "ok" } }));
+    const invoke = vi.spyOn(transport, "invoke");
+    await user.selectOptions(
+      within(panel).getByRole("combobox", { name: "Meeting app" }),
+      "browser",
+    );
+    await user.click(within(panel).getByRole("checkbox", { name: MEETING_MIC }));
+    await user.click(within(panel).getByRole("button", { name: "Start now" }));
+
+    await screen.findByText("Starting meeting…");
+    expect(startCalls(invoke)).toEqual([
+      {
+        mode: "both",
+        meetingAppId: "browser",
+        checks: { headphonesConfirmed: true, meetingMicConfirmed: true },
+      },
+    ]);
+  });
+});
+
+describe("Headphones answer is pre-filled in the dialog from Home and the top bar", () => {
+  const dialogCheckbox = (dialog: HTMLElement, name: string) =>
+    (within(dialog).getByRole("checkbox", { name }) as HTMLInputElement).checked;
+
+  it("ticks headphones when they are detected, and leaves the meeting microphone empty", async () => {
+    const { user } = renderApp({ screen: "home", ...ready({ devices: { phones: "ok" } }) });
+    await user.click(await topBarStart());
+    const dialog = await screen.findByRole("dialog", { name: PANEL });
+    expect(dialogCheckbox(dialog, HEADPHONES)).toBe(true);
+    expect(dialogCheckbox(dialog, MEETING_MIC)).toBe(false);
+  });
+
+  it("leaves both unticked when no headphones are detected", async () => {
+    const { user } = renderApp({ screen: "home", ...noPhones() });
+    await user.click(await topBarStart());
+    const dialog = await screen.findByRole("dialog", { name: PANEL });
+    expect(dialogCheckbox(dialog, HEADPHONES)).toBe(false);
+    expect(dialogCheckbox(dialog, MEETING_MIC)).toBe(false);
   });
 });
