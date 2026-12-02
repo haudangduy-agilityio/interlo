@@ -921,6 +921,7 @@ fn latency_event_carries_target_percentiles() {
                 p50_ms: second_delay,
                 p95_ms: target_delay,
             }),
+            voice: None,
         }
     );
 }
