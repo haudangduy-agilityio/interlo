@@ -248,6 +248,18 @@ fn start_refusals_run_in_the_fixed_order() {
         rig.fake.load_gate.wait_for_arrival(1);
         // A granted microphone is remembered, so the setup fails on a device.
         rig.fake.devices.lock().unwrap().clear();
+        // The mode comes before the session that exists.
+        assert_eq!(code("loud", false).0, ErrorCode::InvalidInput);
+        for mode in ["off", "listen"] {
+            assert_eq!(
+                code(mode, false),
+                (
+                    ErrorCode::NotImplemented,
+                    "This mode is not available yet.".to_string()
+                ),
+                "{mode}"
+            );
+        }
         assert_eq!(
             code("speak", false),
             (
