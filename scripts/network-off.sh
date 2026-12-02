@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Run a command with the network denied by the operating system (macOS sandbox).
 #   scripts/network-off.sh cargo test -p meeting-core --offline --features test-support egress
+# Any network attempt inside the sandbox kills the process with SIGKILL (the
+# profile has `with send-signal SIGKILL`), so a program that swallows a refused
+# connect still fails the run. The command gets no error to swallow. A parent
+# that ignores the death of the child that made the attempt can hide it.
 # Before the command runs, a canary proves that the sandbox really blocks the
-# network: it must fail inside the sandbox and succeed outside it. A canary that
-# reaches the network inside, one that fails outside too (offline), or a sandbox
-# that cannot run a command at all, is NOT RUN (exit 2), never a pass.
-# Exit codes: the exit code of the command; 2 not run; 64 bad usage.
+# network: it must fail (or be killed) inside the sandbox and succeed outside it.
+# A canary that reaches the network inside, one that fails outside too (offline),
+# or a sandbox that cannot run a command at all, is NOT RUN (exit 2), never a pass.
+# Exit codes: the exit code of the command (137 when it was killed by SIGKILL);
+# 2 not run; 64 bad usage.
 # Test hooks (environment): NETWORK_OFF_SANDBOX_EXEC replaces the sandbox tool;
 # NETWORK_OFF_CANARY replaces the canary command (run inside, then outside).
 set -u
@@ -13,7 +18,7 @@ set -u
 set -f
 
 SANDBOX_EXEC="${NETWORK_OFF_SANDBOX_EXEC:-/usr/bin/sandbox-exec}"
-PROFILE='(version 1)(allow default)(deny network*)'
+PROFILE='(version 1)(allow default)(deny network* (with send-signal SIGKILL))'
 DEFAULT_CANARY='/usr/bin/curl -sS --max-time 3 -o /dev/null https://example.com'
 
 if [ -n "${NETWORK_OFF_SANDBOX_EXEC:-}${NETWORK_OFF_CANARY:-}" ]; then
