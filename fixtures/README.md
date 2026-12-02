@@ -29,6 +29,7 @@ Every file under `fixtures/` has one row, and `node scripts/fixtures.mjs check` 
 | `ipc/events/latency.json` | text | not needed: no recorded voice | none |
 | `ipc/events/models_progress.json` | text | not needed: no recorded voice | none |
 | `ipc/events/status.json` | text | not needed: no recorded voice | none |
+| `ipc/events/voice.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_already_downloading.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_invalid_input.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_licence_not_accepted.json` | text | not needed: no recorded voice | none |

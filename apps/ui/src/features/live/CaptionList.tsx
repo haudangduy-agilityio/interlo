@@ -2,6 +2,7 @@ import { memo, useLayoutEffect, useRef, useState } from "react";
 import {
   INCOMING_SOURCE_ID,
   OUTGOING_SOURCE_ID,
+  type LineVoice,
   type SessionCaption,
 } from "../../ipc/meetingSession";
 import { useT, type MessageKey } from "../../shared/i18n";
@@ -21,6 +22,12 @@ const SPEAKER_KEY: Record<string, MessageKey> = {
   [OUTGOING_SOURCE_ID]: "caption.you",
 };
 
+const VOICE_KEY: Record<LineVoice["status"], MessageKey> = {
+  pending: "caption.voice.pending",
+  started: "caption.voice.started",
+  notSpoken: "caption.voice.notSpoken",
+};
+
 // Starting value: a little under one caption row, so a reader a few pixels short of the end
 // still counts as being at the end.
 const AT_BOTTOM_TOLERANCE_PX = 24;
@@ -35,6 +42,9 @@ const CaptionRow = memo(function CaptionRow({ caption: c }: { caption: SessionCa
       : "…";
   const sourceLang = c.sourceId === INCOMING_SOURCE_ID ? "EN" : "VI";
   const targetLang = c.sourceId === INCOMING_SOURCE_ID ? "VI" : "EN";
+  // A line without an English text has nothing to speak.
+  const voice = c.targetText === null ? undefined : c.voice;
+  const voiceParams = voice?.status === "started" ? { ms: voice.delayMs } : undefined;
   return (
     <li className={`caption caption--${c.sourceStatus}`}>
       <div className="caption__src">
@@ -46,6 +56,7 @@ const CaptionRow = memo(function CaptionRow({ caption: c }: { caption: SessionCa
           {c.targetDelayMs !== undefined
             ? ` · ${t("caption.delay", { lang: targetLang, ms: c.targetDelayMs })}`
             : null}
+          {voice ? ` · ${t(VOICE_KEY[voice.status], voiceParams)}` : null}
         </span>
         <span>{c.sourceText}</span>
         {c.sourceStatus !== "final" && (

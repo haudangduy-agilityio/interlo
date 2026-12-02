@@ -21,16 +21,22 @@ engine-host --> playback (queue, mixer) --> audio-io --> virtual microphone (16c
 meeting-core --(events)--> apps/desktop (Tauri bridge) --(channels)--> apps/ui
 ```
 
-`apps/desktop` also depends on `playback`, only for `playback::Direction`: the
-wire type `ipc::Direction` converts to and from it (ADR 0020). It depends on
+The arrow from `engine-host` to `playback` goes through the shell: `engine-host`
+depends on neither `playback` nor `audio-io`. The virtual microphone path is not
+built; the [voice path](#voice-path) ends in the owner's headphones.
+
+`apps/desktop` also depends on `playback`, for the voice player of the session and
+for `playback::Direction`: the wire type `ipc::Direction` converts to and from it
+(ADR 0020). It depends on
 `audio-io` for the readiness probe behind `check_setup` (M1-41): the shell maps the
 report to the IPC status and runs the probe on a blocking thread. Overlapping calls
 share one run, and no microphone is opened while a session runs. It depends on
 `engine-host` for the speech chain, and on `model-store` for the pack check: the
 one session of the app (`src/session/`) refuses or accepts a start, checks the
-`asr` and `translation` packs, loads the speech detector, the recognizer and the
-translator, opens the microphone through `audio-io`, hands the
-samples to the chain and records its status in the privacy policy. The sample flow
+`asr`, `translation` and `voice` packs, loads the speech detector, the recognizer,
+the translator and the voice engine, opens the microphone and then the headphone
+output through `audio-io`, hands the samples to the chain, passes the voice of each
+sentence to the player and records its status in the privacy policy. The sample flow
 of the `demo-data` feature uses `MeetingState` in place of the session.
 
 The shell also depends on `store` for the database. At start, in every build,
@@ -43,9 +49,9 @@ as it is; the app starts without it and logs one line with a code.
 | Crate | Owns | Threads | Must never |
 |---|---|---|---|
 | meeting-core | Protocol, session states, coordinator (line state), policy gate, egress guard (`GuardedClient`) | One actor task for the coordinator | Store audio; rewrite a final line; let text leave the Mac by default |
-| audio-io | Devices, device list and setup report (eight items, typed fixes, Bluetooth warning), readiness probe (microphone permission by a short open, macOS version, tap fact), capture plan (process tap, then 2ch virtual device, else refuse), pure topology planner (`plan_topology`), microphone capture, callback guards, output, ring buffers, resampling | Real-time callback plus one router thread; a short reader thread while the device list runs; a `mic-probe` worker for the microphone check, which can outlive the call while a system dialog is open | Allocate, lock or log in the callback; block capture when a consumer is slow |
-| engine-host | Engine traits (Vad, Recognizer, Translator, Synthesizer, SpeakerId, Summarizer), registry checked by the privacy policy at registration and at every use, test mocks (feature `mock`), segmenter, language gate, the voice activity adapter (`OnnxVad`, in process) and its start and end events (`SpeechDetector`), the recognition adapter (`OnnxRecognizer`, in process: one call takes one slice of speech, 0.1 s to 30 s long, and returns its Vietnamese text), the span rules (`utterance`: lead-in, cut at 15 s, minimum length) and the one speech chain (`live_chain`: samples from a source the shell passes in, to captions, delay, p50 and p95; `cancel` starts no new work and does not wait, `stop` also waits for a sink call that runs; it does not depend on `audio-io`), the translation adapter (`OnnxTranslator`, in process: one call takes one Vietnamese text and returns its English text), the voice adapter (`OnnxSynthesizer`, in process: one call takes one English text and returns the whole sentence as mono samples at the rate that `sample_rate` reports, 48000 Hz; it refuses a text longer than its limit and never returns a part of a sentence) | Per session a reader thread (runs the detector), a recognition thread (runs the recognizer), and a translation thread (translates lines in order, retries once; a panic stops translation only) | Open a network connection; hand out an engine the policy refuses; send anything of a session after its stop |
-| playback | Single playback queue, pitch-preserving speed-up of 1.10x while catching up, play once per segment, unplug hold, mixer and ducking | Real-time callback for the mix | Cut, skip or reorder a segment; send the partner's original audio into the meeting |
+| audio-io | Devices, device list and setup report (eight items, typed fixes, Bluetooth warning), readiness probe (microphone permission by a short open, macOS version, tap fact), capture plan (process tap, then 2ch virtual device, else refuse), pure topology planner (`plan_topology`), microphone capture, callback guards, output traits, the default-headphones rule, headphone output, ring buffers, resampling (also of a whole sentence for an output) | Real-time callbacks (microphone, headphone output) plus one router thread; a short reader thread while the device list runs; a `mic-probe` worker for the microphone check, which can outlive the call while a system dialog is open | Allocate, lock or log in a callback; block capture when a consumer is slow; open the output that follows the system default, or move the sound to another device (ADR 0025) |
+| engine-host | Engine traits (Vad, Recognizer, Translator, Synthesizer, SpeakerId, Summarizer), registry checked by the privacy policy at registration and at every use, test mocks (feature `mock`), segmenter, language gate, the voice activity adapter (`OnnxVad`, in process) and its start and end events (`SpeechDetector`), the recognition adapter (`OnnxRecognizer`, in process: one call takes one slice of speech, 0.1 s to 30 s long, and returns its Vietnamese text), the span rules (`utterance`: lead-in, cut at 15 s, minimum length) and the one speech chain (`live_chain`: samples from a source the shell passes in, to captions, delay, p50 and p95; `cancel` starts no new work and does not wait, `stop` also waits for a sink call that runs; it does not depend on `audio-io`), the translation adapter (`OnnxTranslator`, in process: one call takes one Vietnamese text and returns its English text), the voice adapter (`OnnxSynthesizer`, in process: one call takes one English text and returns the whole sentence as mono samples at the rate that `sample_rate` reports, 48000 Hz; it refuses a text longer than its limit and never returns a part of a sentence) | Per session a reader thread (runs the detector), a recognition thread (runs the recognizer), a translation thread (translates lines in order, retries once; a panic stops translation only), and a voice thread (`live_voice`: makes the voice of translated lines in order, retries once; a panic stops the voice only) | Open a network connection; hand out an engine the policy refuses; send anything of a session after its stop; let a slow voice call hold back text; keep sound that it passed on or dropped; log sentence text |
+| playback | Single playback queue, pitch-preserving speed-up of 1.10x while catching up, play once per segment, unplug hold, voice player (`VoicePlayer`: speaks the queue on a listening output, level limit, lost-output rule), mixer and ducking | No thread of its own: all of it runs on the control side, and the shell ticks the voice player; the real-time callback of the mix is not built | Cut, skip or reorder a segment while the session runs and the output works; write to a lost or closed output; send the partner's original audio into the meeting |
 | store | The one database file: schema version and migrations, journal, projections, full-text index, cascade delete and its cleanup | One writer, background reads; the journal writes through the store connection | Store audio; rewrite a final line; change the content of a database that it refuses |
 | summary-jobs | Job queue (3 attempts, retry 30 s and 60 s, 3-minute lease), citation check, question answerer | Background task | Replace good notes with a bad reply; keep a point without evidence line ids |
 | model-store | Compiled-in model table, size caps, checksums, download gate, the check of the files of a pack on disk (`check_pack`, SHA-256, no symlink, one owner) | Background download task | Run a model that failed its checksum; download without the owner's click |
@@ -56,7 +62,7 @@ as it is; the app starts without it and logs one line with a code.
 | updater (planned, M4-15; the code location is decided in that task) | Update check, background download, signature check with the updater's own key, the "Restart to update" state (D-61, ADR 0015) | Background task | Check or download while a meeting runs; restart the app during a meeting; send more than the request for the manifest file; install an update with a wrong signature; open a connection outside the policy-owned client |
 | driver installer (planned, M1; the code location is decided in that task) | One-press install of the virtual audio driver: native confirmation, pinned download, SHA-256 check, administrator prompt, device wait, loopback test (D-69, ADR 0016) | Background task; the shell shows the dialogs | Bundle or redistribute the installer; take a URL from the webview; run an installer that failed its hash; see the administrator password |
 | integration-tests | Cross-crate tests only: capture, journal replay, pipeline, records, settings, meeting delete down to the file bytes | Test threads | Ship code, or hold logic that belongs to a crate |
-| interlo-desktop (apps/desktop/src-tauri) | Tauri bridge: commands for control, channels for streams; the one session (start, stop, load, capture, policy status) and the check of the model files at launch; opens the database at start; stops an active session when the main page starts loading | Async handlers; slow session work on blocking threads | Send settings or keys to the webview; allow broad capabilities; load a model file that failed its check; allow a download during a session |
+| interlo-desktop (apps/desktop/src-tauri) | Tauri bridge: commands for control, channels for streams; the one session (start, stop, load, capture, headphone output, voice events, policy status) and the check of the model files at launch; opens the database at start; stops an active session when the main page starts loading | Async handlers; slow session work on blocking threads; per session a player thread that ticks the voice player | Send settings or keys to the webview; allow broad capabilities; load a model file that failed its check; allow a download during a session; play the voice on a device that failed the headphones check, or after the session ended |
 
 ## Audio adapter boundary
 
@@ -73,8 +79,9 @@ passes. Every refusal reports all missing or unsafe assignments.
 
 ```text
 CaptureSource (process tap, 2ch virtual device, later others)
-  --push_slice--> ring buffer --> chain --write_frames--> AudioOutput
-                                                (virtual microphone, headphones, ...)
+  --push_slice--> ring buffer --> chain
+chain --(voice samples, through the shell)--> player --write_frames--> AudioOutput
+                                                (headphones; virtual microphone later)
 ```
 
 - **Source contract (`CaptureSource: Send`).** `start` takes the ring producer.
@@ -90,6 +97,19 @@ CaptureSource (process tap, 2ch virtual device, later others)
   again. A non-empty write that takes nothing returns `OutputError::Stalled`,
   never `Ok(0)`; the caller owns the retry policy. `write_frames` runs on a
   control-side worker thread, never in an audio callback. `flush` ends a stream.
+- **Listening contract (`ListeningOutput: AudioOutput`).** An output the owner
+  listens on also reports its `sample_rate`, the device frames that took a written
+  sample (`frames_taken`), the frames played as silence (`silent_frames`) and
+  whether it is lost (`failed`).
+- **Headphone output.** `HeadphoneOutput` opens one output device by its exact
+  name from the device list and refuses a missing or repeated name; it never asks
+  the audio library for the default output (ADR 0025). `default_headphones` gives
+  the name: the default output when its kind is headphones. The caller writes into
+  a ring of at least 100 ms (starting value). The callback (`output_callback`)
+  moves the samples to the first two channels, plays and counts silence when the
+  ring is empty, and runs inside `realtime::section`. A lost device or a changed
+  sample rate marks the output as failed; nothing reconnects. `flush` does
+  nothing here: dropping the output cuts the sound.
 - **Adapters now.** The process tap and the 2ch virtual device are the two
   decided routes (`capture_plan`). The microphone is a third source,
   `MicCapture` (M1-06): it opens an input device by exact name, mixes it down to
@@ -100,17 +120,70 @@ CaptureSource (process tap, 2ch virtual device, later others)
 - **A new source** is one implementer of `CaptureSource`, one `CaptureMethod`
   variant and one line in `capture_plan`. The engine and the playback queue do
   not change.
-- **Playback side.** `SegmentPlayer` stays in `playback`; it carries no samples
-  and `playback` has no audio backend. A player returns `Ok` only after it took
+- **Playback side.** `playback` has no audio backend of its own. It depends on
+  `audio-io` for `ListeningOutput` and for the sentence resampling
+  (`resample_sentence`). `SegmentPlayer` stays in `playback`; it carries no
+  samples. A `SegmentPlayer` returns `Ok` only after it took
   the whole sentence; a sentence that is not marked played, after an error or a
   hold under 30 s, is offered again, to be played from its start. The queue
   passes the speed of each segment: 1.10 from the moment more than 2 s of audio
   waits behind the front segment until nothing waits behind it, otherwise 1.0.
   `playback::speed_up` changes the samples of one segment to that speed with the
-  pitch kept; it allocates, so a player calls it on the control side. A player
-  that writes to an `AudioOutput` is the next step (M1-08, M1-12).
+  pitch kept; it allocates, so a player calls it on the control side.
+  `VoicePlayer` is the player that writes to an output: it takes the queue with
+  `peek_next` and `mark_played`, not through `SegmentPlayer`. A player for the
+  virtual microphone is not built.
 - `crates/audio-io/tests/adapter_boundary.rs` swaps fake sources and sinks
   behind the two traits and checks the chain output on a fixture.
+
+## Voice path
+
+The English voice of each translated sentence goes to the owner's headphones
+(outgoing direction, ADR 0025).
+
+```text
+recognition thread -> translation thread -> voice thread (engine-host)
+                                              | ChainSink::speech(line, ended_ms, samples)
+                                              v
+                              shell: forward to a channel (never blocks)
+                                              v
+                      player thread (shell): playback::VoicePlayer
+                        PlaybackQueue -> speed_up -> resample -> level limit
+                                              | write_frames
+                                              v
+                      audio_io::HeadphoneOutput -> ring -> output callback -> device
+```
+
+- **Voice thread.** One call per translated line, in order, and one retry for a
+  call that fails or gives no sound. A panic gets no retry: the chain reports
+  `voice_stopped` once, makes no further voice call and the next Start loads the
+  engines again. `LiveChain::voice_off` stops further calls after a lost output.
+- **Player.** `VoicePlayer` has no thread and no clock; the player thread ticks it
+  about every 5 ms. A sentence starts after the output took the whole sentence
+  before it. Its output audio is the speed of the queue at that moment, then the
+  rate of the device, then the level limit (a peak above full scale turns the whole
+  sentence down). From the first sound of a sentence on, each tick that it plays
+  prepares one step of the speed-up of the next one. A sentence is marked played
+  when the output took its last sample.
+- **Delay.** The player reports the first sample that the output takes. The shell
+  hands the delay to `LiveChain::record_voice`, which sends the latency report.
+- **Lost output.** The output reports a failure, or takes no sample for 5 s while
+  a sentence is playing. The player closes it and reports `OutputLost`; the playing
+  sentence and every waiting and later one are not spoken. Nothing is held or
+  replayed, and the hold of the queue is not used.
+- **Crashed player.** The shell catches a panic of the player thread, also one raised
+  while a report is delivered. That thread closes the output. The shell then stops
+  further voice calls, marks the waiting and playing lines and every later one as not
+  spoken and sends the `English voice stopped` warning, once per session. Captions and
+  translation continue. A line counts as playing until the last reading of the output
+  shows its last frame taken; a line that ended keeps its delay. A line changes its
+  state in the shell only after its event went out, so a crash inside a report still
+  ends that line.
+- **Session end.** Closing the player drops the output before the call returns, so
+  the playing sentence is cut. Stop marks the session closed and drops the output
+  under the phase lock. It never joins the player thread there: that thread takes
+  the chain gate and then the phase lock. `record_voice` takes the chain gate, so it
+  is never called inside a sink call or under the phase lock.
 
 ## UI features (apps/ui/src/features)
 
@@ -122,7 +195,7 @@ Rows say what exists in the skeleton. Text marked "planned" is not built yet.
 | command bar | Cmd+K palette: filter as you type, Enter runs the first item, Esc closes; go-to items, start and stop, settings, mute, partner voice, subtitle bar, compact window, appearance, language pair, one "Open <meeting title>" per saved meeting. Planned, M4 |
 | home | Ready card, recent meetings. The mode switch lives on Live today. Planned (D-67): greeting, readiness, mode picker, Start meeting, Review setup, This Mac card, Recent meetings; E1 adds a Today section above Recent meetings |
 | setup | Virtual microphone group, Models group, permissions, check and finish |
-| live | Mode switch, mute and pause controls, status, captions. Two direction lanes, partners and notes are planned |
+| live | Mode switch, mute and pause controls, status, captions with the voice state of each line, delay summary lines. Two direction lanes, partners and notes are planned |
 | meetings | History list and title search. Filters and delete are planned |
 | meeting-detail | Overview, summary status (generating, ready, failed), transcript. Notes, action items and export are planned |
 | settings | General, models; voices, vocabulary and hotkeys tabs are static until their commands exist |
@@ -211,7 +284,9 @@ Two layers (D-44, ADR 0009). Layer 1 is readiness: `check_setup` sets `canStart`
 from the microphone, meeting-audio capture, the virtual microphone and the four
 models. Layer 2 is the per-meeting checklist that the owner confirms at every
 Start: headphones, meeting app microphone, meeting app and routing.
-`start_meeting` refuses with `SETUP_INCOMPLETE` or `START_CHECK_FAILED`.
+`start_meeting` refuses with `SETUP_INCOMPLETE` or `START_CHECK_FAILED`. The
+headphones check passes only when the default output is headphones and the box is
+ticked; that device is the voice output of the session (ADR 0025).
 
 ## Build order
 

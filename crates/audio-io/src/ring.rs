@@ -62,15 +62,21 @@ impl RingProducer {
         self.shared.dropped.load(Ordering::Relaxed)
     }
 
-    /// Writes as many samples as fit and returns how many were dropped.
-    pub fn push_slice(&mut self, input: &[f32]) -> usize {
+    /// Samples that fit now. Only this producer fills the ring, so the room
+    /// never shrinks before its next push.
+    pub fn free(&self) -> usize {
         let s = &*self.shared;
-        let cap = s.slots.len();
-        let mask = s.mask;
         let tail = s.tail.load(Ordering::Relaxed);
         let head = s.head.load(Ordering::Acquire);
-        let free = cap - tail.wrapping_sub(head);
-        let n = free.min(input.len());
+        s.slots.len() - tail.wrapping_sub(head)
+    }
+
+    /// Writes as many samples as fit and returns how many were dropped.
+    pub fn push_slice(&mut self, input: &[f32]) -> usize {
+        let n = self.free().min(input.len());
+        let s = &*self.shared;
+        let mask = s.mask;
+        let tail = s.tail.load(Ordering::Relaxed);
         for (i, v) in input[..n].iter().enumerate() {
             s.slots[tail.wrapping_add(i) & mask].store(v.to_bits(), Ordering::Relaxed);
         }
@@ -105,15 +111,20 @@ impl RingConsumer {
         self.shared.dropped.load(Ordering::Relaxed)
     }
 
-    /// Reads up to `out.len()` samples in order and returns the count read.
+    /// Reads up to `out.len()` samples in order and returns the count read. The
+    /// ring keeps no sample that was read.
     pub fn pop_slice(&mut self, out: &mut [f32]) -> usize {
         let s = &*self.shared;
         let mask = s.mask;
         let head = s.head.load(Ordering::Relaxed);
         let tail = s.tail.load(Ordering::Acquire);
         let n = tail.wrapping_sub(head).min(out.len());
-        for (i, slot) in out[..n].iter_mut().enumerate() {
-            *slot = f32::from_bits(s.slots[head.wrapping_add(i) & mask].load(Ordering::Relaxed));
+        for (i, sample) in out[..n].iter_mut().enumerate() {
+            let slot = &s.slots[head.wrapping_add(i) & mask];
+            *sample = f32::from_bits(slot.load(Ordering::Relaxed));
+            // Cleared before the new head is published: after that the slot is
+            // the producer's, and clearing it could destroy a new sample.
+            slot.store(0, Ordering::Relaxed);
         }
         s.head.store(head.wrapping_add(n), Ordering::Release);
         n
@@ -205,6 +216,31 @@ mod tests {
         assert!(c.is_empty());
         p.push_slice(&[0.25]);
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn a_read_sample_leaves_nothing_in_the_ring() {
+        let (mut p, mut c) = ring_buffer(4);
+        let held = |c: &RingConsumer| -> Vec<f32> {
+            let slots = c.shared.slots.iter();
+            slots
+                .map(|slot| f32::from_bits(slot.load(Ordering::Relaxed)))
+                .collect()
+        };
+        p.push_slice(&[1.0, 2.0, 3.0]);
+        let mut out = [0.0; 2];
+        assert_eq!(c.pop_slice(&mut out), 2);
+        assert_eq!(out, [1.0, 2.0]);
+        // The unread sample stays.
+        assert_eq!(held(&c), [0.0, 0.0, 3.0, 0.0]);
+        // Wrap past the end of the slot array.
+        assert_eq!(p.push_slice(&[4.0, 5.0, 6.0]), 0);
+        assert_eq!(c.pop(), Some(3.0));
+        assert_eq!(held(&c), [5.0, 6.0, 0.0, 4.0]);
+        let mut rest = [0.0; 4];
+        assert_eq!(c.pop_slice(&mut rest), 3);
+        assert_eq!(rest, [4.0, 5.0, 6.0, 0.0]);
+        assert_eq!(held(&c), [0.0; 4]);
     }
 
     #[test]

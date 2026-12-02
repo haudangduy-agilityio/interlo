@@ -176,11 +176,32 @@ export interface CaptionEvent {
   delayMs: number;
 }
 
-export interface LatencyEvent {
+export interface Percentiles {
   p50Ms: number;
   p95Ms: number;
-  target: { p50Ms: number; p95Ms: number } | null;
 }
+
+export interface LatencyEvent extends Percentiles {
+  target: Percentiles | null;
+  /** Null until the first English voice of the session is heard. */
+  voice: Percentiles | null;
+}
+
+export const VOICE_STATUSES = ["pending", "started", "notSpoken"] as const;
+export type VoiceStatus = (typeof VOICE_STATUSES)[number];
+
+/** The English voice of one caption line. `lineId` is the one of its caption events. */
+export type VoiceEvent = { lineId: string } & (
+  | {
+      status: "started";
+      /**
+       * Milliseconds from the end-of-speech report, or the forced cut at 15 s, until the
+       * headphone output takes the first sample. A whole number, 0 or more.
+       */
+      delayMs: number;
+    }
+  | { status: Exclude<VoiceStatus, "started">; delayMs: null }
+);
 
 export const MEETING_RUN_STATES = ["idle", "starting", "running", "stopping"] as const;
 export type MeetingRunState = (typeof MEETING_RUN_STATES)[number];
@@ -201,6 +222,7 @@ export const EVENT_CAPTION = "meeting://caption";
 export const EVENT_LATENCY = "meeting://latency";
 export const EVENT_STATUS = "meeting://status";
 export const EVENT_BANNER = "meeting://banner";
+export const EVENT_VOICE = "meeting://voice";
 export const EVENT_MODELS_PROGRESS = "models://progress";
 
 export interface EventMap {
@@ -208,5 +230,6 @@ export interface EventMap {
   "meeting://latency": LatencyEvent;
   "meeting://status": StatusEvent;
   "meeting://banner": BannerEvent;
+  "meeting://voice": VoiceEvent;
   "models://progress": ModelsProgressEvent;
 }

@@ -115,19 +115,27 @@ function Controls(props: LiveViewProps) {
 function LatencyReadout({ session }: { session: SessionState }) {
   const t = useT();
   if (session.status !== "running") return <p className="muted">{t("live.latencyIdle")}</p>;
-  if (!session.latency) return <p className="muted">{t("live.latencyWaiting")}</p>;
+  const { latency } = session;
   return (
     <>
-      <p>{t("live.latency", { p50: session.latency.p50Ms, p95: session.latency.p95Ms })}</p>
-      {session.latency.target ? (
-        <p>
-          {t("live.latencyTarget", {
-            p50: session.latency.target.p50Ms,
-            p95: session.latency.target.p95Ms,
-          })}
-        </p>
+      {latency ? (
+        <>
+          <p>{t("live.latency", { p50: latency.p50Ms, p95: latency.p95Ms })}</p>
+          {latency.target ? (
+            <p>
+              {t("live.latencyTarget", { p50: latency.target.p50Ms, p95: latency.target.p95Ms })}
+            </p>
+          ) : (
+            <p>{t("live.latencyTargetWaiting")}</p>
+          )}
+        </>
       ) : (
-        <p>{t("live.latencyTargetWaiting")}</p>
+        <p className="muted">{t("live.latencyWaiting")}</p>
+      )}
+      {latency?.voice ? (
+        <p>{t("live.latencyVoice", { p50: latency.voice.p50Ms, p95: latency.voice.p95Ms })}</p>
+      ) : (
+        <p>{t("live.latencyVoiceWaiting")}</p>
       )}
     </>
   );

@@ -6,22 +6,25 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use audio_io::{
-    DeviceInfo, DeviceKind, DeviceListError, DeviceSnapshot, MicConfig, MicPermission, ProbeEnv,
-    Transport,
+    AudioOutput, DeviceInfo, DeviceKind, DeviceListError, DeviceSnapshot, HeadphoneOpenError,
+    ListeningOutput, MicConfig, MicPermission, OutputError, ProbeEnv, Transport,
 };
 use engine_host::live_chain::{Clock, FrameSource, MonotonicClock};
-use engine_host::traits::{Engine, Recognition, Recognizer, Translator, Vad};
+use engine_host::traits::{Engine, Recognition, Recognizer, Synthesizer, Translator, Vad};
 use engine_host::{EngineError, FRAME_SAMPLES};
 use meeting_core::policy::Provider;
 use meeting_core::protocol::Language;
 use model_store::{FileDigest, Hasher, ModelFile, Pack, Sha256Hasher};
 
 use crate::commands::setup::{SetupAnswer, SetupCheck};
-use crate::events::{BannerEvent, CaptionEvent, LatencyEvent, RunState, SessionSink, StatusSink};
+use crate::events::{
+    BannerEvent, CaptionEvent, LatencyEvent, RunState, SessionSink, StatusSink, VoiceEvent,
+    VoiceStatus,
+};
 use crate::ipc::{
     IpcResult, MeetingHandle, SetupItemId, SetupState, SetupStatus, StartChecks, StartMeetingArgs,
 };
@@ -30,6 +33,7 @@ use crate::session::capture::{Capture, Microphone, OpenFailed};
 use crate::session::machine::{LoadedEngines, Machine};
 use crate::session::model_check::ModelCheck;
 use crate::session::policy::shared_policy;
+use crate::session::voice::PLAYER_THREAD;
 use crate::session::Session;
 
 /// SHA-256 of the bytes `abc`, the content of every test model file.
@@ -230,6 +234,14 @@ impl Gate {
         self.changed.notify_all();
     }
 
+    /// Hold the calls from now on and give the arrivals so far: the next one
+    /// is held.
+    pub fn hold_from_here(&self) -> usize {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        state.1
+    }
+
     /// Calls that have reached the gate, passed ones included.
     pub fn arrived(&self) -> usize {
         self.state.lock().unwrap().1
@@ -278,6 +290,9 @@ pub enum Load {
     Panic,
     Remote,
     RemoteTranslator,
+    /// The voice model cannot be opened.
+    VoiceFails,
+    RemoteSynthesizer,
 }
 
 /// What the voice detector or the recognizer does at its next call.
@@ -316,6 +331,71 @@ pub struct TranslatorControls {
     pub calls: Mutex<Vec<(String, Language, Language)>>,
     pub returned: AtomicBool,
     pub hold_timed_out: AtomicBool,
+}
+
+/// Samples of one made sentence when the script names none.
+pub const SENTENCE_SAMPLES: usize = 480;
+
+/// What the voice engine does at one call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoiceScript {
+    Sound(Vec<f32>),
+    Error,
+    Panic,
+}
+
+#[derive(Default)]
+pub struct VoiceControls {
+    pub script: Mutex<VecDeque<VoiceScript>>,
+    pub hold: Gate,
+    /// The text of each call.
+    pub calls: Mutex<Vec<String>>,
+    /// Calls that have returned or panicked.
+    pub returned: AtomicUsize,
+}
+
+impl VoiceControls {
+    pub fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+struct FakeSynthesizer {
+    provider: Provider,
+    controls: Arc<VoiceControls>,
+}
+
+impl Engine for FakeSynthesizer {
+    fn provider(&self) -> &Provider {
+        &self.provider
+    }
+}
+
+impl Synthesizer for FakeSynthesizer {
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn synthesize(&mut self, text: &str, _: Language) -> Result<Vec<f32>, EngineError> {
+        struct Returned(Arc<VoiceControls>);
+        impl Drop for Returned {
+            fn drop(&mut self) {
+                self.0.returned.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let _returned = Returned(Arc::clone(&self.controls));
+        self.controls.calls.lock().unwrap().push(text.to_string());
+        if self.controls.hold.pass_bounded() {
+            return Err(EngineError::Backend("voice hold timed out".into()));
+        }
+        let script = self.controls.script.lock().unwrap().pop_front();
+        match script {
+            Some(VoiceScript::Sound(samples)) => Ok(samples),
+            Some(VoiceScript::Error) => Err(EngineError::Backend("scripted".into())),
+            Some(VoiceScript::Panic) => panic!("scripted voice panic"),
+            None => Ok(vec![0.25; SENTENCE_SAMPLES]),
+        }
+    }
 }
 
 struct FakeVad {
@@ -446,6 +526,19 @@ impl Feed {
         state.waiting.extend([0.0_f32; 10 * FRAME_SAMPLES]);
     }
 
+    /// Speech that has not ended yet.
+    pub fn speech(&self, frames: usize) {
+        let mut state = self.0.lock().unwrap();
+        state
+            .waiting
+            .extend(std::iter::repeat_n(0.5_f32, frames * FRAME_SAMPLES));
+    }
+
+    /// Samples that the chain has not read.
+    pub fn waiting(&self) -> usize {
+        self.0.lock().unwrap().waiting.len()
+    }
+
     pub fn fail(&self) {
         self.0.lock().unwrap().failed = true;
     }
@@ -486,6 +579,127 @@ impl Capture for FakeCapture {
     }
 }
 
+#[derive(Default)]
+struct Heard {
+    written: Vec<f32>,
+    taken: usize,
+    looks: usize,
+    failed: bool,
+    closed: bool,
+    /// The next reading of the player panics.
+    panics: bool,
+    /// The most frames the device accepts at one write.
+    room: Option<usize>,
+}
+
+/// One headphone output that the fake computer opened. Its device takes written
+/// frames only when the test says so.
+#[derive(Clone, Default)]
+pub struct Headphones(Arc<Mutex<Heard>>);
+
+impl Headphones {
+    /// A destructor reads it too, so a failed assertion must not abort there.
+    fn heard(&self) -> MutexGuard<'_, Heard> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every sample that was written to the output.
+    pub fn written(&self) -> Vec<f32> {
+        self.heard().written.clone()
+    }
+
+    pub fn closed(&self) -> bool {
+        self.heard().closed
+    }
+
+    /// The device takes up to `frames` more of the written frames.
+    pub fn take(&self, frames: usize) {
+        let mut heard = self.heard();
+        heard.taken = heard.written.len().min(heard.taken + frames);
+    }
+
+    pub fn take_all(&self) {
+        self.take(usize::MAX / 2);
+    }
+
+    /// The device is lost.
+    pub fn fail(&self) {
+        self.heard().failed = true;
+    }
+
+    /// How often the player has read the output.
+    pub fn looks(&self) -> usize {
+        self.heard().looks
+    }
+
+    /// The output panics when the player next reads it.
+    pub fn panic_at_next_look(&self) {
+        self.heard().panics = true;
+    }
+
+    /// The device takes the rest after the last reading of the player, and the
+    /// next reading panics.
+    pub fn take_all_and_panic_at_next_look(&self) {
+        let mut heard = self.heard();
+        heard.taken = heard.written.len();
+        heard.panics = true;
+    }
+
+    /// The device accepts at most `frames` frames at one write.
+    pub fn accept_at_most(&self, frames: usize) {
+        self.heard().room = Some(frames);
+    }
+}
+
+struct FakeOutput {
+    heard: Headphones,
+    journal: Journal,
+}
+
+impl AudioOutput for FakeOutput {
+    fn write_frames(&mut self, frames: &[f32]) -> Result<usize, OutputError> {
+        let mut heard = self.heard.heard();
+        let count = heard.room.unwrap_or(frames.len()).min(frames.len());
+        heard.written.extend_from_slice(&frames[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> Result<(), OutputError> {
+        Ok(())
+    }
+}
+
+impl ListeningOutput for FakeOutput {
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    fn frames_taken(&self) -> u64 {
+        let mut heard = self.heard.heard();
+        if std::mem::take(&mut heard.panics) {
+            drop(heard);
+            panic!("scripted output panic");
+        }
+        heard.looks += 1;
+        heard.taken as u64
+    }
+
+    fn silent_frames(&self) -> u64 {
+        0
+    }
+
+    fn failed(&self) -> bool {
+        self.heard.heard().failed
+    }
+}
+
+impl Drop for FakeOutput {
+    fn drop(&mut self) {
+        self.heard.heard().closed = true;
+        self.journal.add("headphones closed");
+    }
+}
+
 /// The fake computer and its controls. It runs the real setup check on fake
 /// devices.
 pub struct Fake {
@@ -506,6 +720,7 @@ pub struct Fake {
     pub loads: Mutex<Vec<PathBuf>>,
     pub engines: Arc<EngineControls>,
     pub translator: Arc<TranslatorControls>,
+    pub voice: Arc<VoiceControls>,
     pub open_fails: AtomicBool,
     /// The next setup check panics.
     pub setup_panics: AtomicBool,
@@ -518,6 +733,14 @@ pub struct Fake {
     pub opened: Mutex<Vec<MicConfig>>,
     pub feeds: Mutex<Vec<Feed>>,
     pub stopped: Arc<AtomicUsize>,
+    pub headphone_gate: Gate,
+    /// Why the headphones cannot be opened.
+    pub headphone_error: Mutex<Option<HeadphoneOpenError>>,
+    /// The next headphone output is lost from its open on.
+    pub next_output_failed: AtomicBool,
+    /// The name of each headphone output that was asked for.
+    pub asked_headphones: Mutex<Vec<String>>,
+    pub outputs: Mutex<Vec<Headphones>>,
     pub journal: Journal,
 }
 
@@ -536,6 +759,7 @@ impl Fake {
             loads: Mutex::default(),
             engines: Arc::default(),
             translator: Arc::default(),
+            voice: Arc::default(),
             open_fails: AtomicBool::new(false),
             setup_panics: AtomicBool::new(false),
             open_panics: AtomicBool::new(false),
@@ -544,6 +768,11 @@ impl Fake {
             opened: Mutex::default(),
             feeds: Mutex::default(),
             stopped: Arc::default(),
+            headphone_gate: Gate::default(),
+            headphone_error: Mutex::default(),
+            next_output_failed: AtomicBool::new(false),
+            asked_headphones: Mutex::default(),
+            outputs: Mutex::default(),
             journal,
         })
     }
@@ -554,6 +783,14 @@ impl Fake {
             self.feeds.lock().unwrap().len() > index
         });
         self.feeds.lock().unwrap()[index].clone()
+    }
+
+    /// The n-th opened headphone output, from 0.
+    pub fn headphones(&self, index: usize) -> Headphones {
+        until("the headphones are opened", || {
+            self.outputs.lock().unwrap().len() > index
+        });
+        self.outputs.lock().unwrap()[index].clone()
     }
 
     /// Microphones that were opened and are not stopped.
@@ -603,6 +840,7 @@ impl Machine for FakeMac {
                 folder.display()
             ))),
             Some(Load::Panic) => panic!("scripted loader panic"),
+            Some(Load::VoiceFails) => Err(EngineError::Backend("cannot open the voice".into())),
             _ => Ok(LoadedEngines {
                 vad: Box::new(FakeVad {
                     provider: provider("fake-vad"),
@@ -619,6 +857,14 @@ impl Machine for FakeMac {
                         provider("fake-translator")
                     },
                     controls: Arc::clone(&fake.translator),
+                }),
+                synthesizer: Box::new(FakeSynthesizer {
+                    provider: if plan == Some(Load::RemoteSynthesizer) {
+                        Provider::remote("fake-synthesizer")
+                    } else {
+                        provider("fake-synthesizer")
+                    },
+                    controls: Arc::clone(&fake.voice),
                 }),
             }),
         }
@@ -646,6 +892,25 @@ impl Machine for FakeMac {
             }),
         })
     }
+
+    fn open_headphones(&self, name: &str) -> Result<Box<dyn ListeningOutput>, HeadphoneOpenError> {
+        let fake = &self.0;
+        fake.journal.add("open headphones");
+        fake.asked_headphones.lock().unwrap().push(name.to_string());
+        fake.headphone_gate.pass();
+        if let Some(why) = *fake.headphone_error.lock().unwrap() {
+            return Err(why);
+        }
+        let headphones = Headphones::default();
+        if fake.next_output_failed.swap(false, Ordering::SeqCst) {
+            headphones.fail();
+        }
+        fake.outputs.lock().unwrap().push(headphones.clone());
+        Ok(Box::new(FakeOutput {
+            heard: headphones,
+            journal: fake.journal.clone(),
+        }))
+    }
 }
 
 /// One event that the session sent to the webview.
@@ -655,6 +920,14 @@ pub enum Sent {
     Caption(CaptionEvent),
     Latency(LatencyEvent),
     Banner(BannerEvent),
+    Voice(VoiceEvent),
+}
+
+/// A report of the player on whose delivery the webview side panics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportPanic {
+    Voice(VoiceStatus),
+    Latency,
 }
 
 /// The events of a test, in order.
@@ -662,6 +935,7 @@ pub enum Sent {
 pub struct Events {
     sent: Arc<Mutex<Vec<Sent>>>,
     journal: Journal,
+    panic_at: Arc<Mutex<Option<ReportPanic>>>,
 }
 
 impl Events {
@@ -669,7 +943,27 @@ impl Events {
         Self {
             sent: Arc::default(),
             journal,
+            panic_at: Arc::default(),
         }
+    }
+
+    /// Panic once, when the player thread next delivers this report.
+    pub fn panic_at(&self, report: ReportPanic) {
+        *self.panic_at.lock().unwrap() = Some(report);
+    }
+
+    fn deliver(&self, report: ReportPanic) {
+        if std::thread::current().name() != Some(PLAYER_THREAD) {
+            return;
+        }
+        let due = self
+            .panic_at
+            .lock()
+            .unwrap()
+            .take_if(|wanted| *wanted == report)
+            .is_some();
+        // The lock is free again, so the next report passes.
+        assert!(!due, "scripted report panic");
     }
 
     pub fn all(&self) -> Vec<Sent> {
@@ -710,6 +1004,19 @@ impl Events {
             .collect()
     }
 
+    /// The voice states of one line, in order.
+    pub fn voice_of(&self, line_id: &str) -> Vec<(VoiceStatus, Option<u32>)> {
+        self.all()
+            .into_iter()
+            .filter_map(|sent| match sent {
+                Sent::Voice(event) if event.line_id == line_id => {
+                    Some((event.status, event.delay_ms))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn push(&self, sent: Sent) {
         self.sent.lock().unwrap().push(sent);
     }
@@ -728,11 +1035,17 @@ impl SessionSink for Events {
     }
 
     fn emit_latency(&self, event: LatencyEvent) {
+        self.deliver(ReportPanic::Latency);
         self.push(Sent::Latency(event));
     }
 
     fn emit_banner(&self, event: BannerEvent) {
         self.push(Sent::Banner(event));
+    }
+
+    fn emit_voice(&self, event: VoiceEvent) {
+        self.deliver(ReportPanic::Voice(event.status));
+        self.push(Sent::Voice(event));
     }
 }
 
@@ -749,6 +1062,35 @@ impl ManualClock {
 impl Clock for ManualClock {
     fn now_ms(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A clock that moves only when the test moves it, and that can hold the player
+/// thread at its next reading.
+#[derive(Default)]
+pub struct PlayerClock {
+    pub now: ManualClock,
+    pub player: Gate,
+    /// The next reading panics.
+    pub panic_once: AtomicBool,
+    /// The next reading of the player thread panics, once it passed the gate.
+    pub player_panics: AtomicBool,
+}
+
+impl Clock for PlayerClock {
+    fn now_ms(&self) -> u64 {
+        assert!(
+            !self.panic_once.swap(false, Ordering::SeqCst),
+            "scripted clock panic"
+        );
+        if std::thread::current().name() == Some(PLAYER_THREAD) {
+            self.player.pass_bounded();
+            assert!(
+                !self.player_panics.swap(false, Ordering::SeqCst),
+                "scripted player panic"
+            );
+        }
+        self.now.now_ms()
     }
 }
 

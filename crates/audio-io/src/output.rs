@@ -1,6 +1,6 @@
 //! Playback output and the listening-device rule.
 
-use crate::devices::DeviceKind;
+use crate::devices::{DeviceInfo, DeviceKind};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OutputError {
@@ -40,6 +40,22 @@ pub trait AudioOutput: Send {
     fn flush(&mut self) -> Result<(), OutputError>;
 }
 
+/// An output the owner listens on. It reports how far the device is, so the
+/// caller knows when a sentence started and ended.
+///
+/// The counts are in device frames since the open. A frame is in exactly one of
+/// `frames_taken` and `silent_frames`.
+pub trait ListeningOutput: AudioOutput {
+    /// Rate of the device in Hz. The frames of `write_frames` run at this rate.
+    fn sample_rate(&self) -> u32;
+    /// Frames for which the device took a written sample.
+    fn frames_taken(&self) -> u64;
+    /// Frames the device played as silence because no written sample was there.
+    fn silent_frames(&self) -> u64;
+    /// True once the device is lost or its rate changed. Nothing reconnects.
+    fn failed(&self) -> bool;
+}
+
 /// Placeholder output until a real backend exists.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnimplementedOutput;
@@ -67,6 +83,15 @@ pub fn check_listening_device(
         DeviceKind::VirtualOutput16ch => Err(OutputError::VirtualMicrophoneLoop),
         _ => Ok(()),
     }
+}
+
+/// The name of the default output when its kind is headphones.
+pub fn default_headphones(devices: &[DeviceInfo]) -> Option<&str> {
+    devices
+        .iter()
+        .find(|device| device.is_default_output)
+        .filter(|device| device.kind == DeviceKind::Headphones)
+        .map(|device| device.name.as_str())
 }
 
 #[cfg(test)]

@@ -116,6 +116,7 @@ fn read_source(relative: &str) -> String {
 fn callback_files_hold_no_lock_or_log_name() {
     let files = [
         ("src/mic_callback.rs", false),
+        ("src/output_callback.rs", false),
         ("src/ring.rs", true),
         ("src/resample.rs", true),
     ];

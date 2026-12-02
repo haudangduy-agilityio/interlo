@@ -213,14 +213,14 @@ mod default_start {
     use std::sync::{Arc, Mutex};
 
     use audio_io::{
-        DeviceInfo, DeviceKind, DeviceListError, DeviceSnapshot, MicConfig, MicPermission,
-        ProbeEnv, Transport,
+        DeviceInfo, DeviceKind, DeviceListError, DeviceSnapshot, HeadphoneOpenError,
+        ListeningOutput, MicConfig, MicPermission, ProbeEnv, Transport,
     };
     use engine_host::live_chain::MonotonicClock;
     use engine_host::EngineError;
     use interlo_desktop::commands::setup::{SetupAnswer, SetupCheck};
     use interlo_desktop::events::{
-        BannerEvent, CaptionEvent, LatencyEvent, RunState, SessionSink, StatusSink,
+        BannerEvent, CaptionEvent, LatencyEvent, RunState, SessionSink, StatusSink, VoiceEvent,
     };
     use interlo_desktop::ipc::{Direction, ErrorCode, SetMuteArgs, StartChecks, StartMeetingArgs};
     use interlo_desktop::models_dir;
@@ -282,6 +282,13 @@ mod default_start {
         fn open_microphone(&self, _config: MicConfig) -> Result<Microphone, OpenFailed> {
             panic!("a default build opens no capture")
         }
+
+        fn open_headphones(
+            &self,
+            _name: &str,
+        ) -> Result<Box<dyn ListeningOutput>, HeadphoneOpenError> {
+            panic!("a default build opens no output")
+        }
     }
 
     /// Counts every event.
@@ -310,6 +317,10 @@ mod default_start {
         }
 
         fn emit_banner(&self, _event: BannerEvent) {
+            self.add();
+        }
+
+        fn emit_voice(&self, _event: VoiceEvent) {
             self.add();
         }
     }

@@ -8,9 +8,11 @@ pub mod capture;
 pub mod device_list;
 pub mod devices;
 pub mod error;
+pub mod headphone_output;
 pub mod mic;
 pub mod mic_callback;
 pub mod output;
+pub mod output_callback;
 pub mod probe;
 pub mod realtime;
 pub mod resample;
@@ -22,15 +24,25 @@ pub use capture::{capture_plan, CaptureError, CaptureMethod, CaptureSource};
 pub use device_list::{read_devices, DeviceListError, DeviceSnapshot};
 pub use devices::{DeviceInfo, DeviceKind, Transport};
 pub use error::AudioIoError;
+pub use headphone_output::{
+    HeadphoneOpenError, HeadphoneOutput, OutputBackend, OutputBlockHandler, OutputDeviceEntry,
+    OutputErrorHandler, OutputFormat, SystemOutputBackend,
+};
 pub use mic::{select_input, MicBackend, MicCapture, MicConfig};
 pub use mic_callback::{
     InputLevel, MicCallback, MicCounters, MicSetupError, MicStats, MAX_CHUNK_FRAMES,
 };
-pub use output::{check_listening_device, AudioOutput, OutputError};
+pub use output::{
+    check_listening_device, default_headphones, AudioOutput, ListeningOutput, OutputError,
+};
+pub use output_callback::{OutputCallback, OutputCounters, OutputFailure};
 pub use probe::{
     probe_setup, read_system_macos_version, ProbeEnv, ProbeGate, ProbeOutcome, SystemEnv,
 };
-pub use resample::{RateConverter, Resampler, UnsupportedRate, TARGET_SAMPLE_RATE};
+pub use resample::{
+    resample_sentence, RateConverter, Resampler, UnsupportedRate, SENTENCE_SAMPLE_RATE,
+    TARGET_SAMPLE_RATE,
+};
 pub use ring::{ring_buffer, RingConsumer, RingProducer};
 pub use setup_report::{
     build_report, mic_permission_from_error, microphone, InputOpenError, MicPermission, ModelState,

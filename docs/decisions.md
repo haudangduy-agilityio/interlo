@@ -50,6 +50,7 @@ TODO(owner), before the repository is public: commit the wireframe export under 
 | [0021](adr/0021-downloads-https-only-redirects-inside-the-allow-list.md) | Downloads use https only and follow a redirect only inside the pinned allow list (accepted, D-175) |
 | [0022](adr/0022-release-without-apple-developer-id.md) | Release without an Apple Developer account: a locally signed DMG, no notarization, an install guide (accepted, D-188) |
 | [0023](adr/0023-one-database-version-rule.md) | One database file owned by `store`: schema version rule, journal, cleanup after a delete (accepted, D-193) |
+| [0025](adr/0025-voice-only-to-headphones.md) | The English voice plays only on headphones: the default output checked at Start, with the owner's tick, opened by name; a lost device stops the voice and never moves it (accepted) |
 
 ## Scope and release
 
@@ -198,9 +199,9 @@ Other rows that these decisions touch:
 | D-15 | Capture order: process tap for the chosen meeting app, then the 2ch virtual device for that app, else the session does not start. |
 | FR-60 to FR-64 | One playback queue; segments play in order, once, never cut or skipped; backlog speeds up to 1.10x with pitch kept, chosen at the listening check on 2026-11-27; the latency gate includes queue wait. |
 | FR-65, FR-63 | Merge pauses under 600 ms without a sentence-final mark; cut at 10 s at the next pause. |
-| FR-66, FR-67 | Engine failure in a segment: retry once, then keep the caption and play nothing. Unplug: hold the queue; after 30 s mark the rest "not played". |
+| FR-66, FR-67 | Engine failure in a segment: retry once, then keep the caption and play nothing. Unplug: hold the queue; after 30 s mark the rest "not played". The hold is not built for the headphone voice: a lost output stops the voice (ADR 0025); hold and replay stay with issue 89. |
 | FR-70 | Owner English speech is detected from the recognizer output and not translated. |
-| FR-72 | Built-in speakers are refused unless headphones are confirmed. |
+| FR-72 | Built-in speakers are refused unless headphones are confirmed. Replaced for the English voice in the headphones by ADR 0025: the default output must be headphones and the box must be ticked at every Start. |
 
 ## Data and privacy
 

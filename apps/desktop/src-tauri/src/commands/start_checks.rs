@@ -106,8 +106,8 @@ pub fn failed_checks(args: &StartMeetingArgs, facts: &dyn AudioFacts) -> Vec<Sta
         .into_iter()
         .filter(|check| match check {
             StartCheck::Headphones => {
-                facts.output_device() == OutputDevice::BuiltInSpeakers
-                    && !args.checks.headphones_confirmed
+                facts.output_device() != OutputDevice::Headphones
+                    || !args.checks.headphones_confirmed
             }
             StartCheck::MeetingMic => !args.checks.meeting_mic_confirmed,
             StartCheck::MeetingApp => {
@@ -202,30 +202,42 @@ mod tests {
     }
 
     #[test]
-    fn headphones_fail_on_built_in_speakers_until_confirmed() {
-        let speakers = Facts {
-            output: OutputDevice::BuiltInSpeakers,
-            shared: false,
-        };
-        assert_eq!(
-            ids(&failed_checks(&args("app", false, true), &speakers)),
-            ["headphones"]
-        );
-        assert!(failed_checks(&args("app", true, true), &speakers).is_empty());
-    }
-
-    #[test]
-    fn headphones_pass_on_other_output_devices_even_when_unconfirmed() {
-        for output in [OutputDevice::Headphones, OutputDevice::Other] {
+    fn headphones_fail_for_other_outputs() {
+        for output in [OutputDevice::BuiltInSpeakers, OutputDevice::Other] {
             let facts = Facts {
                 output,
                 shared: false,
             };
-            assert!(
-                failed_checks(&args("app", false, true), &facts).is_empty(),
-                "{output:?}"
+            for ticked in [false, true] {
+                assert_eq!(
+                    ids(&failed_checks(&args("app", ticked, true), &facts)),
+                    ["headphones"],
+                    "{output:?}, ticked: {ticked}"
+                );
+            }
+        }
+        // The devices of a setup check: no default output is not headphones.
+        for devices in [
+            Vec::new(),
+            vec![DeviceInfo::new("c", "c", DeviceKind::Headphones)],
+        ] {
+            assert_eq!(
+                ids(&failed_checks(
+                    &args("app", true, true),
+                    &DeviceFacts(&devices)
+                )),
+                ["headphones"]
             );
         }
+    }
+
+    #[test]
+    fn headphones_fail_without_the_tick() {
+        assert_eq!(
+            ids(&failed_checks(&args("app", false, true), &FINE)),
+            ["headphones"]
+        );
+        assert!(failed_checks(&args("app", true, true), &FINE).is_empty());
     }
 
     #[test]
@@ -321,6 +333,6 @@ mod tests {
         let facts = SampleAudioFacts;
         assert_eq!(facts.output_device(), OutputDevice::Headphones);
         assert!(!facts.capture_and_voice_share_device());
-        assert!(failed_checks(&args("app", false, true), &facts).is_empty());
+        assert!(failed_checks(&args("app", true, true), &facts).is_empty());
     }
 }
