@@ -212,15 +212,48 @@ fn use_paths<'a>(tree: &[&'a str], prefix: &[&'a str], paths: &mut Vec<(Vec<&'a 
     }
 }
 
+/// Whether the `use` sign at `at` has a visibility: `pub`, or `pub` and a
+/// parenthesised restriction such as `pub(crate)` or `pub(in crate::wiring)`.
+fn is_public(signs: &[&str], at: usize) -> bool {
+    match at.checked_sub(1).map(|before| signs[before]) {
+        Some("pub") => true,
+        Some(")") => {
+            let (mut depth, mut i) = (0_usize, at - 1);
+            loop {
+                match signs[i] {
+                    ")" => depth += 1,
+                    "(" => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 || i == 0 {
+                    break;
+                }
+                i -= 1;
+            }
+            i > 0 && signs[i - 1] == "pub"
+        }
+        _ => false,
+    }
+}
+
 /// What a `use` of the runtime crate must not do: import a way to build the
-/// environment, or give the crate or its `environment` module another name.
-fn use_reports(statement: &[&str]) -> Vec<String> {
+/// environment, give the crate or its `environment` module another name, make
+/// the crate public to other modules, or bring the crate itself into a module.
+fn use_reports(statement: &[&str], public: bool) -> Vec<String> {
     let mut paths = Vec::new();
     use_paths(statement, &[], &mut paths);
     let mut reports = Vec::new();
     for (path, renamed) in paths {
-        if !matches!(path.first(), Some(&("ort" | "ort_sys"))) {
+        let Some(&krate @ ("ort" | "ort_sys")) = path.first() else {
             continue;
+        };
+        if public {
+            reports.push(format!("re-export of {krate}"));
+        }
+        // `use ::ort;` lets a child module write `use crate::ort::init;`, which
+        // no path check here resolves.
+        if !renamed && path.iter().all(|name| *name == "self" || *name == krate) {
+            reports.push(format!("{krate} by name"));
         }
         for name in &path[1..] {
             if matches!(*name, "init" | "init_from" | "test_util" | "*") {
@@ -251,7 +284,7 @@ fn builder_reports(source: &str) -> Vec<String> {
             let length = rest.iter().position(|sign| *sign == ";");
             let length = length.unwrap_or(rest.len());
             use_end = i + length;
-            reports.extend(use_reports(&rest[1..length]));
+            reports.extend(use_reports(&rest[1..length], is_public(&signs, i)));
         }
         for (name, path) in BUILDER_PATHS {
             if rest.starts_with(path) && !(path[0] == "ort" && i < use_end) {
@@ -498,6 +531,46 @@ fn builder_check_reports_each_listed_way_to_build_the_environment() {
 }
 
 #[test]
+fn builder_check_reports_a_re_export_of_the_runtime_crate() {
+    let samples = [
+        "pub use ::ort;",
+        "pub(crate) use ::ort;",
+        "pub(super) use ort;",
+        "pub(self) use ort;",
+        "pub(in crate::wiring) use ort_sys;",
+        "pub use ort::session::Session;",
+        "pub use {ort::value::Tensor, std::fs};",
+        "pub use std::fs; pub(crate) use ::ort;",
+        "#[allow(unused)] pub use ort;",
+    ];
+    for source in samples {
+        let reports = builder_reports(source);
+        assert!(
+            reports.iter().any(|report| report.contains("re-export")),
+            "missed: {source}"
+        );
+    }
+}
+
+#[test]
+fn builder_check_reports_the_runtime_crate_named_in_a_module() {
+    let samples = [
+        "use ::ort;",
+        "use ort;",
+        "use ort_sys;",
+        "use ort::{self};",
+        "use {ort, std::fs};",
+    ];
+    for source in samples {
+        let reports = builder_reports(source);
+        assert!(
+            reports.iter().any(|report| report.contains("by name")),
+            "missed: {source}"
+        );
+    }
+}
+
+#[test]
 fn builder_check_ignores_comments_strings_and_other_names() {
     let samples = [
         "// ort::init().build()",
@@ -515,9 +588,18 @@ fn builder_check_ignores_comments_strings_and_other_names() {
         "use report::init;",
         "use std::collections::*;",
         "use support::{ort, init};",
+        // A path is not resolved (D1). The `use` that gives `crate::ort` its
+        // meaning is reported by the two re-export and by-name tests above.
         "use crate::{wiring, ort::init};",
         "use {ort::value::Tensor, report::init};",
         "use {ort::value::Tensor, std::collections::*};",
+        "pub use support::ort;",
+        "pub(crate) use crate::wiring::ort;",
+        "pub use report::init;",
+        "use ort::value::Tensor;",
+        "pub(crate) fn f() {} use ort::value::Tensor;",
+        "pub struct S(u8); use ort::value::Tensor;",
+        "use ort::{session::Session};",
     ];
     for source in samples {
         assert_eq!(builder_reports(source), Vec::<String>::new(), "{source}");
