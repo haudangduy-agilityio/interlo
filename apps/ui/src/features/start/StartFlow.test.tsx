@@ -407,3 +407,24 @@ describe("Headphones answer reads a fresh setup check at every Start", () => {
     expect(isTicked(panel)).toBe(false);
   });
 });
+
+describe("A failed Start-time setup check keeps the last good result", () => {
+  it("shows the check-failed toast and leaves the sidebar status as it was", async () => {
+    const { user, transport } = renderApp({
+      screen: "home",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    await screen.findByText("Everything is ready on this Mac.");
+    const start = await topBarStart();
+    const real = transport.invoke.bind(transport) as (c: string, a?: unknown) => Promise<unknown>;
+    vi.spyOn(transport, "invoke").mockImplementation(((cmd: string, args?: unknown) =>
+      cmd === "check_setup"
+        ? Promise.reject(new Error("probe failed"))
+        : real(cmd, args)) as never);
+    await user.click(start);
+
+    expect(await screen.findByText(/probe failed/)).toBeTruthy();
+    expect(screen.queryByRole("dialog", { name: PANEL })).toBeNull();
+    expect(screen.getByText("Everything is ready on this Mac.")).toBeTruthy();
+  });
+});
