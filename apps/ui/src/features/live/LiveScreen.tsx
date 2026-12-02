@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useAppState, useToast } from "../../app/AppState";
 import { useClient } from "../../ipc/ClientProvider";
 import { toUiError } from "../../ipc/errors";
@@ -20,6 +20,10 @@ export function LiveScreen() {
   const [mode, setMode] = useState<MeetingMode>("both");
   const { banner, fail, clear } = useActionFailure();
   const startForm = useStartForm();
+  const sessionStatus = useRef(session.status);
+  useLayoutEffect(() => {
+    sessionStatus.current = session.status;
+  }, [session.status]);
 
   const setupBlocked = session.startFailure?.kind === "setup-incomplete";
   const settingsOpen = app.settingsOpen;
@@ -51,9 +55,12 @@ export function LiveScreen() {
     let detected = false;
     try {
       detected = headphonesDetected(await client.checkSetup());
-    } catch {
-      // Left empty on purpose; the Start gate still asks the owner.
+    } catch (e) {
+      // The box stays empty and the owner confirms it by hand, but the failure is shown.
+      toast(t("start.checkFailed", { message: toUiError(e).message }), "error");
     }
+    // A meeting may have begun during the check. Its panel would reappear when it stops.
+    if (sessionStatus.current !== "idle") return;
     startForm.begin(detected);
   };
 

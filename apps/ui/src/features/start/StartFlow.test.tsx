@@ -405,6 +405,28 @@ describe("Headphones answer reads a fresh setup check at every Start", () => {
     await user.click(start);
     const panel = await screen.findByRole("region", { name: PANEL });
     expect(isTicked(panel)).toBe(false);
+    expect(await screen.findByText(/probe failed/)).toBeTruthy();
+  });
+
+  it("does not open the Live panel when a meeting began during the setup check", async () => {
+    const app = renderApp({ screen: "live", ...ready({ devices: { phones: "ok" } }) });
+    const start = await liveStart();
+    const real = app.transport.invoke.bind(app.transport) as (
+      c: string,
+      a?: unknown,
+    ) => Promise<unknown>;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(app.transport, "invoke").mockImplementation(((cmd: string, args?: unknown) =>
+      cmd === "check_setup" ? gate.then(() => real(cmd, args)) : real(cmd, args)) as never);
+    await app.user.click(start);
+    await app.emit("meeting://status", { state: "running" });
+    release();
+    await screen.findByText("Meeting running.");
+    // The panel is hidden while the meeting runs; it must not come back when the meeting stops.
+    await app.emit("meeting://status", { state: "idle" });
+    expect(await liveStart()).toBeTruthy();
+    expect(screen.queryByRole("region", { name: PANEL })).toBeNull();
   });
 });
 
