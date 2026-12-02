@@ -103,6 +103,7 @@ export function SidebarView(props: SidebarViewProps) {
           </small>
           <Meter label={t("shell.memory")} unavailable />
           {meter.hint}
+          <span className="localcard__ram">{t("shell.modelsRam")}</span>
         </div>
         <Button onClick={props.onOpenSettings}>{t("nav.settings")}</Button>
       </div>

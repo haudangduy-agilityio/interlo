@@ -1,7 +1,7 @@
 import { isActiveDownload } from "../../ipc/modelsProgress";
 import type { ModelsProgressEvent, ModelState, SetupItemState } from "../../ipc/types";
 import { useT } from "../../shared/i18n";
-import { Button } from "../../shared/ui";
+import { Button, Icon } from "../../shared/ui";
 import { DownloadProgress } from "./DownloadProgress";
 
 export interface ModelDownloadControlProps {
@@ -15,6 +15,8 @@ export interface ModelDownloadControlProps {
   onDownload: (id: string) => void;
   onCancel: (id: string) => void;
   unavailable?: boolean;
+  /** A small button with a download icon, for a row of the Setup page. */
+  compact?: boolean;
 }
 
 /**
@@ -30,6 +32,7 @@ export function ModelDownloadControl({
   onDownload,
   onCancel,
   unavailable = false,
+  compact = false,
 }: ModelDownloadControlProps) {
   const t = useT();
   // The list can say "downloading" or "installing" before the first event, so that counts too.
@@ -40,10 +43,12 @@ export function ModelDownloadControl({
     <>
       {canDownload ? (
         <Button
+          size={compact ? "sm" : undefined}
           aria-label={t("setup.downloadNamed", { name: label })}
           unavailable={unavailable}
           onClick={() => onDownload(id)}
         >
+          {compact ? <Icon name="download" size={13} /> : null}
           {t("common.download")}
         </Button>
       ) : null}

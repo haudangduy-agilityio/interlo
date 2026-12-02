@@ -22,6 +22,7 @@ export function TopBarView(props: TopBarViewProps) {
   const t = useT();
   const pair = useUnavailable();
   const swap = useUnavailable();
+  const theme = useUnavailable();
   return (
     <div className="top" role="toolbar" aria-label={t("topbar.label")}>
       <div className="pair">
@@ -63,6 +64,12 @@ export function TopBarView(props: TopBarViewProps) {
       <a className="iconbtn" href={surfaceHref("compact-panel")} aria-label={t("topbar.compact")}>
         <Icon name="panel" size={17} />
       </a>
+      <span className="iconwrap">
+        <button type="button" className="iconbtn" aria-label={t("topbar.theme")} {...theme.attrs}>
+          <Icon name="sliders" size={17} />
+        </button>
+        {theme.hint}
+      </span>
     </div>
   );
 }

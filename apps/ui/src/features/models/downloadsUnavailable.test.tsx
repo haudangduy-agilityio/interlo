@@ -3,12 +3,19 @@ import { cleanup, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { renderApp } from "../../shared/testing/renderApp";
 import { sampleModels } from "../../ipc/mockTransport";
+import { findSetupRow, setupRow } from "../../shared/testing/setupRow";
 
 const sentence = "Downloading models is not available yet.";
-const downloadFix = "Download this model, then choose Check again.";
+const downloadFix = "Download this model, then choose Re-check.";
 
-const rowOf = (label: string) =>
-  screen.getByText(label, { selector: "li > span" }).closest("li") as HTMLElement;
+// The row title on the Setup page, by the name the Download button uses.
+const ROW_TITLE: Record<string, string> = {
+  "Speech recognition model": "Speech recognition",
+  "Translation model": "Translation",
+  "English voice model": "English voices",
+  "Vietnamese voice model": "Vietnamese voices",
+};
+const rowOf = (label: string) => setupRow(ROW_TITLE[label] ?? label);
 
 function expectLockedRow(label: string) {
   const row = within(rowOf(label));
@@ -32,7 +39,7 @@ describe("model download availability", () => {
       kind: "tauri",
       models: sampleModels().map((m) => ({ ...m, state: "missing" })),
     });
-    await screen.findByText("Speech recognition model", { selector: "li > span" });
+    await findSetupRow("Speech recognition");
     for (const label of [
       "Speech recognition model",
       "Translation model",
@@ -52,20 +59,20 @@ describe("model download availability", () => {
       devices: { mic: "missing" },
       models: sampleModels().map((m) => ({ ...m, state: stateOf(m.id) })),
     });
-    await screen.findByText("Speech recognition model", { selector: "li > span" });
+    await findSetupRow("Speech recognition");
     expectLockedRow("Speech recognition model");
 
     const device = within(rowOf("Microphone"));
     expect(
       device.getByText(
-        "Allow microphone access for Interlo in System Settings, then choose Check again.",
+        "Allow microphone access for Interlo in System Settings, then choose Re-check.",
       ),
     ).toBeTruthy();
     expect(device.queryByText(sentence)).toBeNull();
 
     const installing = within(rowOf("Translation model"));
     expect(
-      installing.getByText("Wait until the install finishes, then choose Check again."),
+      installing.getByText("Wait until the install finishes, then choose Re-check."),
     ).toBeTruthy();
     expect(installing.queryByText(sentence)).toBeNull();
   });

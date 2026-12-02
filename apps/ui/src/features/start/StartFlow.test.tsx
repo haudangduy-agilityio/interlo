@@ -212,7 +212,7 @@ describe("Before you start dialog from Home and the top bar", () => {
     const { user } = renderApp({ screen: "home" });
     await screen.findByText("Some setup items are missing.");
     await user.click(await topBarStart());
-    expect(await screen.findByRole("heading", { name: "Setup", level: 1 })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Set up Interlo", level: 1 })).toBeTruthy();
     expect(screen.queryByRole("dialog", { name: PANEL })).toBeNull();
   });
 });

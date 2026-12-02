@@ -30,7 +30,7 @@ describe("SetupView", () => {
         onDownload={noop}
       />,
     );
-    expect(html).toContain("Not turned on yet: Models.");
+    expect(html).toContain("1 of 8 ready");
     expect(html).toContain('aria-label="Download English voice model"');
     expect(html).not.toContain('aria-label="Download Microphone"');
   });

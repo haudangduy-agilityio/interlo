@@ -41,7 +41,7 @@ describe("sidebar (AC-12, AC-32)", () => {
     expect((search as HTMLButtonElement).disabled).toBe(true);
     expect(search.textContent).toContain("⌘K");
     const nav = within(mainNav());
-    for (const label of ["Today", "Live meeting", "Meetings", "Workspace", "Setup"]) {
+    for (const label of ["Home", "Live meeting", "Meetings", "Workspace", "Setup"]) {
       expect(nav.getByRole("button", { name: label }).querySelector("svg")).toBeTruthy();
     }
     expect(within(aside).getByRole("button", { name: "Settings" })).toBeTruthy();
@@ -51,10 +51,10 @@ describe("sidebar (AC-12, AC-32)", () => {
   it("marks the open screen and moves the mark when another entry is pressed", async () => {
     const { user } = renderApp(ready());
     const nav = within(mainNav());
-    expect(nav.getByRole("button", { name: "Today" }).getAttribute("aria-current")).toBe("page");
+    expect(nav.getByRole("button", { name: "Home" }).getAttribute("aria-current")).toBe("page");
     await user.click(nav.getByRole("button", { name: "Meetings" }));
     expect(nav.getByRole("button", { name: "Meetings" }).getAttribute("aria-current")).toBe("page");
-    expect(nav.getByRole("button", { name: "Today" }).hasAttribute("aria-current")).toBe(false);
+    expect(nav.getByRole("button", { name: "Home" }).hasAttribute("aria-current")).toBe(false);
   });
 
   it("keeps Meetings marked while a meeting is open", async () => {
@@ -106,6 +106,18 @@ describe("Setup badge and Local-only card (AC-13, AC-14)", () => {
     expect(meter.hasAttribute("aria-valuenow")).toBe(false);
   });
 
+  // TASK-272 AC-14: the Local-only card names what the meter will show, with no number.
+  it("has a Models RAM caption under the meter and no figure", async () => {
+    renderApp(ready());
+    const meter = await screen.findByRole("meter", { name: "Memory" });
+    const caption = within(sidebar()).getByText("Models RAM");
+    expect(caption.className).toContain("localcard__ram");
+    expect(caption.textContent).toBe("Models RAM");
+    expect(meter.compareDocumentPosition(caption) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(meter.hasAttribute("aria-valuenow")).toBe(false);
+    expect(within(sidebar()).queryByText(/\d+(?:\.\d+)?\s*\/\s*\d+\s*GB/)).toBeNull();
+  });
+
   it("says Meeting running with the live dot while a meeting runs", async () => {
     const { user, emit } = renderApp(ready());
     await user.click(await bar().findByRole("button", { name: "Start meeting" }));
@@ -132,6 +144,22 @@ describe("top bar, idle (AC-15)", () => {
     expect(inBar.getByRole("link", { name: "Compact window" }).getAttribute("href")).toBe(
       "#surface=compact-panel",
     );
+  });
+
+  // TASK-272 AC-13: the theme button of the wireframe is drawn, disabled.
+  it("has a disabled theme button with the sliders icon after the compact window link", async () => {
+    renderApp(ready());
+    const inBar = bar();
+    const theme = inBar.getByRole("button", { name: "Switch light or dark" }) as HTMLButtonElement;
+    expect(theme.disabled).toBe(true);
+    expect(theme.className).toContain("iconbtn");
+    expect(theme.title).toBe("Not available yet");
+    const hint = document.getElementById(theme.getAttribute("aria-describedby") as string);
+    expect(hint?.textContent).toBe("Not available yet");
+    const svg = theme.querySelector("svg");
+    expect(svg?.getAttribute("width")).toBe("17");
+    const compact = inBar.getByRole("link", { name: "Compact window" });
+    expect(compact.compareDocumentPosition(theme) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
 
@@ -179,14 +207,14 @@ describe("Start from the top bar (AC-16, AC-17, AC-18, AC-35)", () => {
     const { user } = renderApp(ready());
     await user.click(await bar().findByRole("button", { name: "More start options" }));
     await user.click(screen.getByRole("menuitem", { name: "Review setup" }));
-    expect(await screen.findByRole("heading", { name: "Setup", level: 1 })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Set up Interlo", level: 1 })).toBeTruthy();
   });
 
   it("opens Setup with a toast naming what is not on, and no dialog, when setup is not ready", async () => {
     const { user } = renderApp({ devices: { vmic: "missing" } });
     await screen.findByText("Some setup items are missing.");
     await user.click(bar().getByRole("button", { name: "Start meeting" }));
-    expect(await screen.findByRole("heading", { name: "Setup", level: 1 })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Set up Interlo", level: 1 })).toBeTruthy();
     expect(screen.getByText(/^Finish setup first\. Not turned on yet: .+\.$/)).toBeTruthy();
     expect(screen.queryByRole("dialog")).toBeNull();
     const start = bar().getByRole("button", { name: "Start meeting" }) as HTMLButtonElement;

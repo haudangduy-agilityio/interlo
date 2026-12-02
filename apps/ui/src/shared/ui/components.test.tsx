@@ -148,4 +148,22 @@ describe("Icon", () => {
     expect(svg?.getAttribute("aria-hidden")).toBe("true");
     expect(svg?.getAttribute("stroke")).toBe("currentColor");
   });
+
+  // TASK-272: paths copied from the wireframe icon set. `sliders` is the same path as `setup`.
+  it.each([
+    ["check", "m5 12 5 5L20 7"],
+    ["download", "M12 4v11M7 11l5 5 5-5M5 20h14"],
+    ["volume", "M4 9v6h4l5 4V5L8 9zM16 9a4 4 0 0 1 0 6"],
+    ["shield", "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"],
+  ] as const)("draws the %s icon", (name, path) => {
+    const { container } = render(<Icon name={name} />);
+    expect(container.querySelector("path")?.getAttribute("d")).toBe(path);
+  });
+
+  it("draws sliders with the same path as setup", () => {
+    const sliders = render(<Icon name="sliders" />).container.querySelector("path");
+    const setup = render(<Icon name="setup" />).container.querySelector("path");
+    expect(sliders?.getAttribute("d")).toBeTruthy();
+    expect(sliders?.getAttribute("d")).toBe(setup?.getAttribute("d"));
+  });
 });
