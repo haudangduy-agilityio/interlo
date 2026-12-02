@@ -74,11 +74,19 @@ fn backend(what: &str, error: impl std::fmt::Display) -> EngineError {
 }
 
 /// The runtime allows one environment per process, and builds it once for the
-/// life of the process. Every adapter shares this one.
+/// life of the process. Every adapter shares this one. Telemetry is off because
+/// Interlo must send nothing about its use to anyone (D-76). The first build wins,
+/// so no other code builds the environment: `tests/runtime_environment.rs`
+/// checks both rules.
 pub(crate) fn shared_environment() -> Result<Environment, EngineError> {
     static ENVIRONMENT: OnceLock<Result<Environment, String>> = OnceLock::new();
     ENVIRONMENT
-        .get_or_init(|| ort::init().build().map_err(|e| e.to_string()))
+        .get_or_init(|| {
+            ort::init()
+                .with_telemetry(false)
+                .build()
+                .map_err(|e| e.to_string())
+        })
         .clone()
         .map_err(|e| backend("runtime start", e))
 }

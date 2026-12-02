@@ -9,6 +9,7 @@ import {
   EVENT_LATENCY,
   EVENT_MODELS_PROGRESS,
   EVENT_STATUS,
+  EVENT_VOICE,
   type AppSettings,
   type BannerEvent,
   type CancelModelDownloadArgs,
@@ -28,6 +29,7 @@ import {
   type SetupStatus,
   type StartMeetingArgs,
   type StatusEvent,
+  type VoiceEvent,
 } from "./types";
 
 export type TransportKind = "tauri" | "mock";
@@ -51,6 +53,7 @@ export interface Client {
   onLatency(cb: (e: LatencyEvent) => void): () => void;
   onStatus(cb: (e: StatusEvent) => void): () => void;
   onBanner(cb: (e: BannerEvent) => void): () => void;
+  onVoice(cb: (e: VoiceEvent) => void): () => void;
   onModelsProgress(cb: (e: ModelsProgressEvent) => void): () => void;
 }
 
@@ -124,6 +127,7 @@ export function createClient(transport: Transport, kind: TransportKind = "mock")
     onLatency: (cb) => on(EVENT_LATENCY, cb),
     onStatus: (cb) => on(EVENT_STATUS, cb),
     onBanner,
+    onVoice: (cb) => on(EVENT_VOICE, cb),
     onModelsProgress: (cb) => on(EVENT_MODELS_PROGRESS, cb),
   };
 }

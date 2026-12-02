@@ -47,6 +47,9 @@ export const en = {
   "caption.status.pending": "translating",
   "caption.status.failed": "translation failed",
   "caption.status.notTranslated": "not translated",
+  "caption.voice.pending": "Voice waiting",
+  "caption.voice.started": "Voice {ms} ms",
+  "caption.voice.notSpoken": "Not spoken",
 
   // ---- Home ----
   "home.seeAll": "See all",
@@ -75,6 +78,8 @@ export const en = {
   "live.latency": "Vietnamese latency: median {p50} ms, 95th percentile {p95} ms.",
   "live.latencyTarget": "English latency: median {p50} ms, 95th percentile {p95} ms.",
   "live.latencyTargetWaiting": "English latency: waiting for data.",
+  "live.latencyVoice": "Voice latency: median {p50} ms, 95th percentile {p95} ms.",
+  "live.latencyVoiceWaiting": "Voice latency: waiting for data.",
   "live.captionsEmptyTitle": "No captions yet",
   "live.captionsEmptyBody": "Captions appear here once a meeting starts.",
   "live.resumedToast": "Resumed.",
@@ -107,7 +112,8 @@ export const en = {
   "start.meetingMic": "My meeting app microphone is set to Interlo",
   "start.now": "Start now",
   "start.fixSteps": "Fix steps",
-  "start.fix.headphones": 'Put on headphones, then tick "I use headphones".',
+  "start.fix.headphones":
+    'Choose headphones as the sound output of your Mac, then tick "I use headphones".',
   "start.fix.meetingMic":
     'In your meeting app, set the microphone to Interlo, then tick "My meeting app microphone is set to Interlo".',
   "start.fix.meetingApp": "Choose your meeting app in the list.",

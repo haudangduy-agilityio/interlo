@@ -4,7 +4,10 @@
 Cargo.toml                 Rust workspace; every crate below is a member
 crates/
   meeting-core/            protocol, session states, coordinator, policy gate, egress guard and only HTTP client, start-check input rules
-  audio-io/                devices, device list, setup report, readiness probe, capture plan, topology planner, microphone capture, callback guards, output, ring buffer, resampler
+  audio-io/                devices, device list, setup report, readiness probe, capture plan, topology planner, microphone capture, callback guards, output, headphone output, ring buffer, resampler
+    src/output.rs            output traits (`AudioOutput`, `ListeningOutput`), listening-device rule, default-headphones rule
+    src/headphone_output.rs  headphone output (`HeadphoneOutput`): one device opened by name, backend trait, system backend
+    src/output_callback.rs   the output callback core: ring to interleaved block, counters, failure mark (callback safe)
     src/device_list.rs       reads the device list with one fixed system tool, sorts devices into kinds
     src/setup_report.rs      the eight setup items with typed fixes and the Bluetooth warning
     src/topology.rs          pure role assignment and routing refusal planner
@@ -21,8 +24,11 @@ crates/
     tests/mic_callback.rs    callback core without a sound card: level, ring never blocks, conversion, counters
     tests/mic_capture.rs     microphone source on a fake backend: device by name, errors, start and stop
     tests/topology.rs        pure topology planning across modes and device-role rules
-  engine-host/             engine traits, registry (policy-checked), test mocks, segmenter, language gate, speech events and features, utterance spans, live chain, ONNX adapters
-  playback/                playback queue, speed-up, mixer
+    tests/headphone_output.rs  headphone output on a fake sound card: default headphones, device by name, partial writes, callback, lost device, close
+  engine-host/             engine traits, registry (policy-checked), test mocks, segmenter, language gate, speech events and features, utterance spans, live chain and its voice thread, ONNX adapters
+  playback/                playback queue, speed-up, voice player, mixer
+    src/player.rs            voice player (`VoicePlayer`): speaks the queue on a listening output
+    tests/player.rs          voice player with a fake output and a fake clock
   store/                   the one database file: schema versions, journal, projections, full-text index
     migrations/              numbered SQL changes of the schema, applied at open
     src/schema.rs            version rule and migration records
@@ -50,7 +56,7 @@ apps/
     src/native_confirm.rs  native dialog that proves an owner click (ADR 0006)
     src/navigation.rs      webview navigation rules (only the app itself)
     src/models_dir.rs      developer-only model folder from the environment
-    src/session/           one session controller, capture, model check, engine loading, policy and test fakes
+    src/session/           one session controller, capture, model check, engine loading, voice player thread and voice events, policy and test fakes
     tests/                 IPC contract, security config, demo-data gate, native confirm gate,
                            network boundary
     build.rs               registers the command list for the capability check

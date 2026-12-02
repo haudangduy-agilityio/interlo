@@ -83,6 +83,11 @@ export function SessionProvider({
         else frame.current ??= requestAnimationFrame(flush);
       }),
       client.onLatency((e) => dispatch({ type: "latency", event: e })),
+      // A voice state belongs to a line, so a line that still waits for its frame goes first.
+      client.onVoice((e) => {
+        flush();
+        dispatch({ type: "voice", event: e });
+      }),
       client.onBanner((e) => dispatch({ type: "banner", event: e })),
       client.onModelsProgress((e) => dispatchModels({ type: "progress", event: e })),
     ];

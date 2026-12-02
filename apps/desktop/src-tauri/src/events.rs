@@ -10,6 +10,7 @@ pub const MEETING_CAPTION: &str = "meeting://caption";
 pub const MEETING_LATENCY: &str = "meeting://latency";
 pub const MEETING_STATUS: &str = "meeting://status";
 pub const MEETING_BANNER: &str = "meeting://banner";
+pub const MEETING_VOICE: &str = "meeting://voice";
 pub const MODELS_PROGRESS: &str = "models://progress";
 
 /// Caption events are batched per this window; see `CaptionCoalescer`.
@@ -36,6 +37,35 @@ pub struct LatencyEvent {
     pub p50_ms: u32,
     pub p95_ms: u32,
     pub target: Option<LatencyTarget>,
+    /// Delays of the first sound of a sentence. Absent before the first one.
+    pub voice: Option<LatencyVoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatencyVoice {
+    pub p50_ms: u32,
+    pub p95_ms: u32,
+}
+
+/// The voice state of one caption line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceEvent {
+    pub line_id: String,
+    pub status: VoiceStatus,
+    /// Milliseconds from the end of speech to the first sound. `null` for
+    /// every status but `started`.
+    pub delay_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceStatus {
+    /// The line has an English text and no first sound yet.
+    Pending,
+    Started,
+    NotSpoken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +151,7 @@ pub trait SessionSink: StatusSink + Send + Sync {
     fn emit_caption(&self, event: CaptionEvent);
     fn emit_latency(&self, event: LatencyEvent);
     fn emit_banner(&self, event: BannerEvent);
+    fn emit_voice(&self, event: VoiceEvent);
 }
 
 impl<R: tauri::Runtime> SessionSink for tauri::AppHandle<R> {
@@ -134,6 +165,10 @@ impl<R: tauri::Runtime> SessionSink for tauri::AppHandle<R> {
 
     fn emit_banner(&self, event: BannerEvent) {
         emit(self, MEETING_BANNER, event);
+    }
+
+    fn emit_voice(&self, event: VoiceEvent) {
+        emit(self, MEETING_VOICE, event);
     }
 }
 

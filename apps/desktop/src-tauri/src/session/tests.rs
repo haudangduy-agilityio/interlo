@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use audio_io::{DeviceInfo, DeviceKind, MicConfig, MicPermission, Transport};
+use audio_io::{DeviceInfo, DeviceKind, HeadphoneOpenError, MicConfig, MicPermission, Transport};
 use engine_host::live_chain::Clock;
 use meeting_core::egress::test_support::{FakeTransport, RecordingLog};
 use meeting_core::egress::{GuardedClient, Purpose, Request};
@@ -16,15 +16,18 @@ use model_store::DownloadRegistry;
 
 use crate::commands::models::request_download_with;
 use crate::events::{
-    BannerEvent, BannerKind, CaptionEvent, LatencyEvent, LatencyTarget, RunState, TargetStatus,
+    BannerEvent, BannerKind, CaptionEvent, LatencyEvent, LatencyTarget, LatencyVoice, RunState,
+    TargetStatus, VoiceStatus,
 };
 use crate::ipc::SetupState::{Error, Missing, Ok as Ready};
 use crate::ipc::{Direction, ErrorCode, IpcError, IpcResult, MeetingHandle, SetMuteArgs};
 use crate::native_confirm;
 use crate::session::testing::{
-    model_states, start_args, until, working_devices, Load, ManualClock, Mode, ReleaseOnDrop, Rig,
-    Sent, TranslationScript,
+    model_states, start_args, until, working_devices, Headphones, Load, ManualClock, Mode,
+    PlayerClock, ReleaseOnDrop, ReportPanic, Rig, Sent, TranslationScript, VoiceScript,
+    SENTENCE_SAMPLES,
 };
+use crate::session::voice::TICK;
 use meeting_core::protocol::Language;
 
 const MODELS_FAILED: &str = "The speech models could not be loaded.";
@@ -238,6 +241,7 @@ fn start_refusals_run_in_the_fixed_order() {
     assert!(rig.events.all().is_empty());
 
     // A session that is starting comes before the setup.
+    *rig.fake.devices.lock().unwrap() = working_devices();
     rig.fake.load_gate.hold();
     thread::scope(|scope| {
         let held = scope.spawn(|| rig.start());
@@ -296,23 +300,26 @@ fn start_checks_the_permission_while_starting() {
 
 #[test]
 fn start_checks_read_the_output_device() {
-    for (output, accepted) in [
-        (Some(DeviceKind::Headphones), true),
-        (Some(DeviceKind::BuiltInSpeakers), false),
-        (None, false),
-        (Some(DeviceKind::Other), true),
+    for output in [
+        Some(DeviceKind::Headphones),
+        Some(DeviceKind::BuiltInSpeakers),
+        None,
+        Some(DeviceKind::Other),
     ] {
-        let rig = Rig::new();
-        *rig.fake.devices.lock().unwrap() = with_output(output);
-        let result = rig.start_with(&start_args("speak", false));
-        if accepted {
-            assert!(result.is_ok(), "{output:?}: {result:?}");
-        } else {
-            let refused = result.unwrap_err();
-            assert_eq!(refused.code, ErrorCode::StartCheckFailed, "{output:?}");
-            assert_eq!(refused.details, Some(vec!["headphones".to_string()]));
+        for ticked in [true, false] {
+            let rig = Rig::new();
+            *rig.fake.devices.lock().unwrap() = with_output(output);
+            let result = rig.start_with(&start_args("speak", ticked));
+            if output == Some(DeviceKind::Headphones) && ticked {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                let refused = result.unwrap_err();
+                assert_eq!(refused.code, ErrorCode::StartCheckFailed, "{output:?}");
+                assert_eq!(refused.details, Some(vec!["headphones".to_string()]));
+                assert!(rig.fake.asked_headphones.lock().unwrap().is_empty());
+            }
+            assert_eq!(rig.fake.asked.lock().unwrap().len(), 1, "one device read");
         }
-        assert_eq!(rig.fake.asked.lock().unwrap().len(), 1, "one device read");
     }
 }
 
@@ -333,6 +340,7 @@ fn start_opens_the_setup_microphone_after_the_load() {
                 "load start",
                 "load end",
                 "open",
+                "open headphones",
                 "status Running"
             ]
         );
@@ -890,6 +898,30 @@ fn latency_event_carries_target_percentiles() {
                 p50_ms: target_delay,
                 p95_ms: target_delay,
             }),
+            voice: None,
+        }
+    );
+    // A second line with a shorter English delay makes the two percentiles differ.
+    rig.fake.translator.hold.hold();
+    caption_one(&rig, 0, 2);
+    rig.fake.translator.hold.wait_for_arrival(2);
+    clock.set(1000);
+    rig.fake.translator.hold.release();
+    // One latency event per source line and one per translated line.
+    until("second target latency", || latency_events(&rig).len() == 4);
+    let second_delay = rig.events.captions()[3].target_delay_ms.unwrap();
+    assert_eq!(second_delay, 300);
+    let latest = latency_events(&rig).last().unwrap().clone();
+    assert_eq!(
+        latest,
+        LatencyEvent {
+            p50_ms: 0,
+            p95_ms: 0,
+            target: Some(LatencyTarget {
+                p50_ms: second_delay,
+                p95_ms: target_delay,
+            }),
+            voice: None,
         }
     );
 }
@@ -1083,4 +1115,1075 @@ fn no_caption_follows_stop_with_a_held_translator() {
         rig.events.strong_count() == sink_count_before_start
     });
     assert_eq!(rig.events.all(), after_stop);
+}
+
+#[test]
+fn bad_voice_pack_refuses_start() {
+    let rig = Rig::new();
+    assert_eq!(
+        model_states(&rig.session.check_setup()),
+        [Ready, Ready, Ready, Ready]
+    );
+    fs::write(rig.folder.at("voice/sub/w.bin"), b"abd").unwrap();
+    assert_eq!(refusal(rig.start()), failed(FILE_FAILED));
+    assert_eq!(
+        rig.hashed("voice/sub/w.bin"),
+        2,
+        "launch check and pre-load check"
+    );
+    assert!(rig.fake.loads.lock().unwrap().is_empty());
+    assert!(rig.fake.opened.lock().unwrap().is_empty());
+    assert!(!rig.events.statuses().contains(&Running));
+}
+
+#[test]
+fn voice_load_failure_refuses_start() {
+    for plan in [Load::VoiceFails, Load::RemoteSynthesizer] {
+        let rig = Rig::new();
+        rig.fake.next_loads.lock().unwrap().push_back(plan);
+        assert_eq!(refusal(rig.start()), failed(MODELS_FAILED), "{plan:?}");
+        assert!(rig.fake.opened.lock().unwrap().is_empty());
+        assert!(!rig.events.statuses().contains(&Running));
+        assert_eq!(rig.fake.voice.call_count(), 0);
+        rig.start().unwrap();
+        assert_eq!(rig.fake.loads.lock().unwrap().len(), 2);
+    }
+}
+
+/// The lines of `source` that print, log or write a file. Only the body of a
+/// test module is left out, so product code before and after it is scanned.
+fn logging_lines(source: &str) -> Vec<&str> {
+    const BANNED: [&str; 13] = [
+        "print!",
+        "println!",
+        "writeln!",
+        "dbg!",
+        "log::",
+        "tracing::",
+        "fs::",
+        "File::",
+        "OpenOptions",
+        "write!",
+        "write_all",
+        "stdout",
+        "stderr",
+    ];
+    let mut lines = source.lines();
+    let mut found = Vec::new();
+    let mut after_cfg_test = false;
+    while let Some(line) = lines.next() {
+        let code = line.trim();
+        if after_cfg_test && opens_module(code) {
+            // The formatter puts the closing brace at the indentation of `mod`.
+            let end = line.replace(line.trim_start(), "}");
+            assert!(lines.any(|line| line == end), "no end of `{code}`");
+        } else if !code.starts_with("//") && BANNED.iter().any(|banned| code.contains(banned)) {
+            found.push(code);
+        }
+        after_cfg_test = code == "#[cfg(test)]";
+    }
+    found
+}
+
+/// A line like `pub(crate) mod tests {`.
+fn opens_module(code: &str) -> bool {
+    code.ends_with('{') && code.split(' ').rev().nth(2) == Some("mod")
+}
+
+/// Every Rust file below `folder`, as a path below `root`.
+fn rust_files(root: &str, folder: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(format!("{root}/{folder}")).unwrap() {
+        let entry = entry.unwrap();
+        let path = format!("{folder}/{}", entry.file_name().to_string_lossy());
+        if entry.file_type().unwrap().is_dir() {
+            files.extend(rust_files(root, &path));
+        } else if path.ends_with(".rs") {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// Every file of these crates holds sentence text or voice samples, or can.
+const SCANNED_FOLDERS: [&str; 2] = ["crates/engine-host/src", "crates/playback/src"];
+
+/// The files of the shell and of the audio output that hold them.
+const SCANNED_FILES: [&str; 10] = [
+    "apps/desktop/src-tauri/src/events.rs",
+    "apps/desktop/src-tauri/src/session/controller.rs",
+    "apps/desktop/src-tauri/src/session/engines.rs",
+    "apps/desktop/src-tauri/src/session/machine.rs",
+    "apps/desktop/src-tauri/src/session/voice.rs",
+    "crates/audio-io/src/headphone_output.rs",
+    "crates/audio-io/src/output.rs",
+    "crates/audio-io/src/output_callback.rs",
+    "crates/audio-io/src/resample.rs",
+    "crates/audio-io/src/ring.rs",
+];
+
+/// The only such lines in the scanned files, each exactly as written and in the
+/// order of the paths: the name of an event, a constant message, and reads of
+/// model files.
+const ALLOWED_LINES: [(&str, &str); 7] = [
+    (
+        "apps/desktop/src-tauri/src/events.rs",
+        r#"eprintln!("emit failed: {name}");"#,
+    ),
+    (
+        "crates/engine-host/src/live_chain.rs",
+        r#"eprintln!("{FORCED_CUT_LINE}");"#,
+    ),
+    (
+        "crates/engine-host/src/onnx_seq2seq.rs",
+        "let length = std::fs::metadata(path).map_err(unreadable)?.len();",
+    ),
+    (
+        "crates/engine-host/src/onnx_seq2seq.rs",
+        "std::fs::read_to_string(path).map_err(unreadable)",
+    ),
+    (
+        "crates/engine-host/src/onnx_voice.rs",
+        "let metadata = std::fs::metadata(path).map_err(|error| {",
+    ),
+    (
+        "crates/engine-host/src/onnx_voice.rs",
+        r#"std::fs::read(path).map_err(|_| EngineError::Backend(format!("cannot read {name}")))?;"#,
+    ),
+    (
+        "crates/engine-host/src/onnx_voice_graphs.rs",
+        "let file = std::fs::File::open(path)",
+    ),
+];
+
+#[test]
+fn voice_code_logs_no_text_and_writes_no_file() {
+    // The scan itself finds each kind.
+    for bad in [
+        "eprintln!(\"{line}\");",
+        "    log::info!(\"{text}\");",
+        "std::fs::write(path, samples)?;",
+        "writeln!(out, \"{text}\")?;",
+        "std::io::stderr().lock().flush()?;",
+        "io::stdout().lock().flush()?;",
+        "file.write_all(&bytes)?;",
+    ] {
+        assert_eq!(logging_lines(bad).len(), 1, "{bad}");
+    }
+    assert!(logging_lines("// a comment may say println!").is_empty());
+    // Only a test module is left out: the lines after it are scanned, also
+    // after a nested one.
+    let source = "#[cfg(test)]\npub(crate) mod tests {\n    fn a() {\n        \
+                  dbg!(a);\n    }\n}\nfn b() { dbg!(b) }";
+    assert_eq!(logging_lines(source), ["fn b() { dbg!(b) }"]);
+    let source = "mod a {\n    #[cfg(test)]\n    mod tests {\n        \
+                  dbg!(a);\n    }\n    fn b() { dbg!(b) }\n}";
+    assert_eq!(logging_lines(source), ["fn b() { dbg!(b) }"]);
+    // A module that the app builds is scanned.
+    assert_eq!(logging_lines("mod tests {\n    dbg!(a);\n}"), ["dbg!(a);"]);
+
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
+    let mut files = SCANNED_FILES.map(String::from).to_vec();
+    for folder in SCANNED_FOLDERS {
+        files.extend(rust_files(root, folder));
+    }
+    files.sort();
+    for needed in [
+        "crates/engine-host/src/live_chain.rs",
+        "crates/engine-host/src/live_translate.rs",
+        "crates/engine-host/src/live_voice.rs",
+        "crates/playback/src/player.rs",
+    ] {
+        assert!(files.iter().any(|file| file == needed), "{needed}");
+    }
+    let mut found = Vec::new();
+    for file in &files {
+        let source = fs::read_to_string(format!("{root}/{file}"))
+            .unwrap_or_else(|error| panic!("{file}: {error}"));
+        let lines = logging_lines(&source).into_iter();
+        found.extend(lines.map(|line| (file.clone(), line.to_string())));
+    }
+    let allowed = ALLOWED_LINES.map(|(file, line)| (file.to_string(), line.to_string()));
+    assert_eq!(found, allowed);
+}
+
+const VOICE_STOPPED: &str = "English voice stopped. Captions and translation keep running.";
+const HEADPHONES_LOST: &str = "Headphones disconnected. The English voice stopped. \
+                               Reconnect them, press Stop, then Start.";
+const HEADPHONES_FAILED: &str = "The headphone output could not be opened.";
+
+const PENDING: (VoiceStatus, Option<u32>) = (VoiceStatus::Pending, None);
+
+fn started(delay_ms: u32) -> (VoiceStatus, Option<u32>) {
+    (VoiceStatus::Started, Some(delay_ms))
+}
+
+fn warning(message: &str) -> BannerEvent {
+    BannerEvent {
+        kind: BannerKind::Warning,
+        message: message.to_string(),
+    }
+}
+
+/// The working computer with other headphones as the default output.
+fn with_default_headphones(name: &str) -> Vec<DeviceInfo> {
+    let mut devices = with_output(None);
+    devices.push(
+        DeviceInfo::new(name, name, DeviceKind::Headphones)
+            .with_channels(0, 2)
+            .with_transport(Transport::Bluetooth)
+            .with_defaults(false, true),
+    );
+    devices
+}
+
+fn asked_headphones(rig: &Rig) -> Vec<String> {
+    rig.fake.asked_headphones.lock().unwrap().clone()
+}
+
+fn voice_calls_returned(rig: &Rig) -> usize {
+    rig.fake.voice.returned.load(Ordering::SeqCst)
+}
+
+/// The lines with an English text, in the order they got it.
+fn english_lines(rig: &Rig) -> Vec<String> {
+    rig.events
+        .captions()
+        .into_iter()
+        .filter(|caption| caption.target_status == TargetStatus::Done)
+        .map(|caption| caption.line_id)
+        .collect()
+}
+
+/// Speak one sentence into the n-th microphone and wait for its English text.
+fn translated_line(rig: &Rig, microphone: usize) -> String {
+    let before = english_lines(rig).len();
+    rig.fake.feed(microphone).utterance();
+    until("the English line", || english_lines(rig).len() > before);
+    english_lines(rig).remove(before)
+}
+
+/// Wait for `count` voice states of the line, and give all that it has.
+fn voice_of(rig: &Rig, line: &str, count: usize) -> Vec<(VoiceStatus, Option<u32>)> {
+    until("the voice events", || {
+        rig.events.voice_of(line).len() >= count
+    });
+    rig.events.voice_of(line)
+}
+
+fn states_of(rig: &Rig, line: &str, count: usize) -> Vec<VoiceStatus> {
+    voice_of(rig, line, count)
+        .into_iter()
+        .map(|(state, _)| state)
+        .collect()
+}
+
+fn wait_written(output: &Headphones, samples: usize) {
+    until("the sound reaches the output", || {
+        output.written().len() >= samples
+    });
+}
+
+/// Wait until a whole tick of the player has run after this call.
+fn wait_for_ticks(output: &Headphones) {
+    let seen = output.looks();
+    until("the player ticks", || output.looks() >= seen + 2);
+}
+
+/// Time for a wrong event or a wrong call to arrive. A right build cannot fail
+/// because this wait was too short.
+fn settle() {
+    thread::sleep(Duration::from_millis(100));
+}
+
+/// Start a session and play its first sentence up to its first sample.
+fn playing_sentence(rig: &Rig) -> (String, Headphones) {
+    rig.start().unwrap();
+    let line = translated_line(rig, 0);
+    let output = rig.fake.headphones(0);
+    wait_written(&output, SENTENCE_SAMPLES);
+    output.take(1);
+    voice_of(rig, &line, 2);
+    (line, output)
+}
+
+/// A playing sentence, a pending one whose voice call is held, and a player
+/// thread that is held before its next tick: only the code that ends the
+/// session can close the output now.
+fn held_mid_speech(rig: &Rig, clock: &PlayerClock) -> (String, Headphones) {
+    let (_, output) = playing_sentence(rig);
+    rig.fake.voice.hold.hold();
+    let waiting = translated_line(rig, 0);
+    rig.fake.voice.hold.wait_for_arrival(2);
+    let seen = clock.player.hold_from_here();
+    clock.player.wait_for_arrival(seen + 1);
+    (waiting, output)
+}
+
+#[test]
+fn start_opens_the_checked_headphones() {
+    let rig = Rig::new();
+    rig.fake.load_gate.hold();
+    thread::scope(|scope| {
+        let held = scope.spawn(|| rig.start());
+        rig.fake.load_gate.wait_for_arrival(1);
+        // Another default output after the check: the checked one is opened.
+        *rig.fake.devices.lock().unwrap() = with_default_headphones("Buds");
+        rig.fake.load_gate.release();
+        held.join().unwrap().unwrap();
+    });
+    assert_eq!(asked_headphones(&rig), ["Phones"]);
+    assert_eq!(
+        rig.fake.journal.all(),
+        [
+            "status Starting",
+            "load start",
+            "load end",
+            "open",
+            "open headphones",
+            "status Running"
+        ]
+    );
+    // A made sentence reaches that output by itself.
+    translated_line(&rig, 0);
+    let output = rig.fake.headphones(0);
+    wait_written(&output, SENTENCE_SAMPLES);
+    assert_eq!(output.written(), vec![0.25; SENTENCE_SAMPLES]);
+    assert!(!output.closed());
+}
+
+#[test]
+fn an_output_that_cannot_open_refuses_start_and_closes_the_microphone() {
+    for why in [
+        HeadphoneOpenError::DeviceNotFound,
+        HeadphoneOpenError::NameNotUnique,
+        HeadphoneOpenError::OpenFailed,
+    ] {
+        let rig = Rig::new();
+        *rig.fake.headphone_error.lock().unwrap() = Some(why);
+        assert_eq!(refusal(rig.start()), failed(HEADPHONES_FAILED), "{why:?}");
+        assert_eq!(rig.events.statuses(), [Starting, Idle]);
+        assert_eq!(rig.fake.opened.lock().unwrap().len(), 1);
+        assert_eq!(rig.fake.open_captures(), 0, "{why:?}");
+        assert!(!active(&rig));
+        *rig.fake.headphone_error.lock().unwrap() = None;
+        rig.start().unwrap();
+    }
+}
+
+#[test]
+fn a_translated_line_reports_pending_then_started() {
+    let clock = Arc::new(ManualClock::default());
+    let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+    rig.start().unwrap();
+    let line = translated_line(&rig, 0);
+    assert_eq!(voice_of(&rig, &line, 1), [PENDING]);
+    let output = rig.fake.headphones(0);
+    wait_written(&output, SENTENCE_SAMPLES);
+    wait_for_ticks(&output);
+    assert_eq!(rig.events.voice_of(&line), [PENDING], "no first sound yet");
+    clock.set(2_000);
+    wait_for_ticks(&output);
+    output.take(1);
+    assert_eq!(voice_of(&rig, &line, 2), [PENDING, started(2_000)]);
+
+    // The English text goes out before the voice state of its line.
+    let events = rig.events.all();
+    let english = events
+        .iter()
+        .position(|sent| matches!(sent, Sent::Caption(c) if c.target_status == TargetStatus::Done));
+    let pending = events
+        .iter()
+        .position(|sent| matches!(sent, Sent::Voice(_)));
+    assert!(english.unwrap() < pending.unwrap(), "{events:?}");
+
+    // The first sound adds the voice delays to the latency report.
+    until("the voice latency", || {
+        latency_events(&rig)
+            .iter()
+            .any(|latency| latency.voice.is_some())
+    });
+    assert_eq!(
+        latency_events(&rig).last().unwrap().voice,
+        Some(LatencyVoice {
+            p50_ms: 2_000,
+            p95_ms: 2_000
+        })
+    );
+    output.take_all();
+    wait_for_ticks(&output);
+    assert_eq!(rig.events.voice_of(&line), [PENDING, started(2_000)]);
+}
+
+#[test]
+fn the_reported_delay_is_within_20_ms() {
+    // A tick sees a first sample within half of the tolerance.
+    assert!(TICK <= Duration::from_millis(10), "{TICK:?}");
+    let clock = Arc::new(ManualClock::default());
+    let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+    rig.start().unwrap();
+    // The speech ends now.
+    clock.set(1_000);
+    let line = translated_line(&rig, 0);
+    let output = rig.fake.headphones(0);
+    wait_written(&output, SENTENCE_SAMPLES);
+    // The output takes the first sample between two ticks, at 4420 ms.
+    clock.set(4_420);
+    wait_for_ticks(&output);
+    output.take(1);
+    let (state, delay) = voice_of(&rig, &line, 2)[1];
+    assert_eq!(state, VoiceStatus::Started);
+    let delay = delay.unwrap();
+    assert!((3_420..=3_440).contains(&delay), "{delay}");
+}
+
+/// One sentence from its end of speech at 1000 ms to its first sound at
+/// 3000 ms: what the output got and what the screen got.
+fn heard(owner_speaks: bool) -> (Vec<f32>, Vec<(VoiceStatus, Option<u32>)>) {
+    let clock = Arc::new(ManualClock::default());
+    let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+    let _voice = ReleaseOnDrop(&rig.fake.voice.hold);
+    let _recognizer = ReleaseOnDrop(&rig.fake.engines.recognizer_gate);
+    let ramp: Vec<f32> = (0..SENTENCE_SAMPLES)
+        .map(|n| n as f32 / SENTENCE_SAMPLES as f32)
+        .collect();
+    rig.fake
+        .voice
+        .script
+        .lock()
+        .unwrap()
+        .push_back(VoiceScript::Sound(ramp));
+    rig.fake.voice.hold.hold();
+    rig.start().unwrap();
+    clock.set(1_000);
+    let line = translated_line(&rig, 0);
+    rig.fake.voice.hold.wait_for_arrival(1);
+    if owner_speaks {
+        // The next sentence ended and waits for the recognizer, and another one
+        // goes on.
+        rig.fake.engines.recognizer_gate.hold();
+        rig.fake.feed(0).utterance();
+        rig.fake.engines.recognizer_gate.wait_for_arrival(2);
+        rig.fake.feed(0).speech(40);
+        until("the speech is read", || rig.fake.feed(0).waiting() == 0);
+    }
+    rig.fake.voice.hold.release();
+    let output = rig.fake.headphones(0);
+    wait_written(&output, SENTENCE_SAMPLES);
+    clock.set(3_000);
+    wait_for_ticks(&output);
+    output.take(1);
+    let voice = voice_of(&rig, &line, 2);
+    (output.written(), voice)
+}
+
+#[test]
+fn a_sentence_plays_the_same_while_the_owner_speaks() {
+    let silent = heard(false);
+    assert_eq!(silent.1, [PENDING, started(2_000)]);
+    assert_eq!(silent.0.len(), SENTENCE_SAMPLES);
+    assert_eq!(heard(true), silent);
+}
+
+#[test]
+fn a_sentence_without_voice_reads_not_spoken() {
+    let rig = Rig::new();
+    rig.fake
+        .voice
+        .script
+        .lock()
+        .unwrap()
+        .extend([VoiceScript::Error, VoiceScript::Error]);
+    rig.start().unwrap();
+    let failed_line = translated_line(&rig, 0);
+    assert_eq!(
+        states_of(&rig, &failed_line, 2),
+        [VoiceStatus::Pending, VoiceStatus::NotSpoken]
+    );
+    let next = translated_line(&rig, 0);
+    let output = rig.fake.headphones(0);
+    wait_written(&output, SENTENCE_SAMPLES);
+    output.take(1);
+    assert_eq!(
+        states_of(&rig, &next, 2),
+        [VoiceStatus::Pending, VoiceStatus::Started]
+    );
+    assert!(rig.events.banners().is_empty());
+}
+
+#[test]
+fn a_lost_output_warns_once_and_reopens_nothing() {
+    use VoiceStatus::{NotSpoken, Pending, Started};
+    let rig = Rig::new();
+    let _release = ReleaseOnDrop(&rig.fake.voice.hold);
+    let (playing, output) = playing_sentence(&rig);
+    rig.fake.voice.hold.hold();
+    let unmade = translated_line(&rig, 0);
+    rig.fake.voice.hold.wait_for_arrival(2);
+    output.fail();
+    // Both lines read it while the voice call of the second one still runs.
+    assert_eq!(states_of(&rig, &playing, 3), [Pending, Started, NotSpoken]);
+    assert_eq!(states_of(&rig, &unmade, 2), [Pending, NotSpoken]);
+    assert_eq!(voice_calls_returned(&rig), 1);
+    wait_for_banner(&rig);
+    assert!(output.closed());
+    // A line that gets its English text now does not wait for that call.
+    let during = translated_line(&rig, 0);
+    assert_eq!(states_of(&rig, &during, 2), [Pending, NotSpoken]);
+    assert_eq!(voice_calls_returned(&rig), 1);
+    rig.fake.voice.hold.release();
+    until("the held call returns", || voice_calls_returned(&rig) == 2);
+    let later = translated_line(&rig, 0);
+    assert_eq!(states_of(&rig, &later, 2), [Pending, NotSpoken]);
+    settle();
+    assert_eq!(rig.events.banners(), [warning(HEADPHONES_LOST)]);
+    assert_eq!(rig.events.voice_of(&playing).len(), 3);
+    assert_eq!(rig.events.voice_of(&unmade).len(), 2, "once");
+    assert_eq!(rig.events.voice_of(&during).len(), 2, "once");
+    assert_eq!(rig.events.voice_of(&later).len(), 2);
+    assert_eq!(asked_headphones(&rig), ["Phones"]);
+    assert_eq!(output.written().len(), SENTENCE_SAMPLES);
+    assert_eq!(rig.events.statuses(), [Starting, Running]);
+    assert!(rig.session.is_active());
+}
+
+#[test]
+fn captions_continue_after_a_lost_output() {
+    let rig = Rig::new();
+    let (_, output) = playing_sentence(&rig);
+    output.fail();
+    wait_for_banner(&rig);
+    for _ in 0..2 {
+        let line = translated_line(&rig, 0);
+        assert_eq!(
+            states_of(&rig, &line, 2),
+            [VoiceStatus::Pending, VoiceStatus::NotSpoken]
+        );
+    }
+    settle();
+    let english: Vec<String> = rig
+        .events
+        .captions()
+        .into_iter()
+        .filter(|caption| caption.target_status == TargetStatus::Done)
+        .map(|caption| caption.target)
+        .collect();
+    assert_eq!(english, ["en text 1", "en text 2", "en text 3"]);
+    assert_eq!(
+        rig.fake.voice.call_count(),
+        1,
+        "no voice call is made after the loss"
+    );
+    assert_eq!(rig.events.statuses(), [Starting, Running]);
+}
+
+#[test]
+fn the_next_start_chooses_the_headphones_again() {
+    let rig = Rig::new();
+    let (_, lost) = playing_sentence(&rig);
+    lost.fail();
+    wait_for_banner(&rig);
+    rig.stop().unwrap();
+    *rig.fake.devices.lock().unwrap() = with_default_headphones("Buds");
+    rig.start().unwrap();
+    assert_eq!(asked_headphones(&rig), ["Phones", "Buds"]);
+    let line = translated_line(&rig, 1);
+    let output = rig.fake.headphones(1);
+    wait_written(&output, SENTENCE_SAMPLES);
+    output.take(1);
+    assert_eq!(
+        states_of(&rig, &line, 2),
+        [VoiceStatus::Pending, VoiceStatus::Started]
+    );
+    assert_eq!(rig.events.banners(), [warning(HEADPHONES_LOST)]);
+    assert_eq!(lost.written().len(), SENTENCE_SAMPLES);
+}
+
+#[test]
+fn a_loss_before_running_is_reported_once_running() {
+    let rig = Rig::new();
+    rig.fake.next_output_failed.store(true, Ordering::SeqCst);
+    rig.start().unwrap();
+    wait_for_banner(&rig);
+    let line = translated_line(&rig, 0);
+    assert_eq!(
+        states_of(&rig, &line, 2),
+        [VoiceStatus::Pending, VoiceStatus::NotSpoken]
+    );
+    settle();
+    let events = rig.events.all();
+    let running = events
+        .iter()
+        .position(|sent| *sent == Sent::Status(Running));
+    let banner = events
+        .iter()
+        .position(|sent| matches!(sent, Sent::Banner(_)));
+    assert!(running.unwrap() < banner.unwrap(), "{events:?}");
+    assert_eq!(rig.events.banners(), [warning(HEADPHONES_LOST)]);
+    assert_eq!(rig.events.statuses(), [Starting, Running]);
+    assert_eq!(rig.fake.voice.call_count(), 0);
+    assert!(rig.fake.headphones(0).written().is_empty());
+}
+
+#[test]
+fn a_default_change_keeps_the_device() {
+    let rig = Rig::new();
+    rig.start().unwrap();
+    let output = rig.fake.headphones(0);
+    for devices in [
+        with_default_headphones("Buds"),
+        with_output(Some(DeviceKind::BuiltInSpeakers)),
+    ] {
+        *rig.fake.devices.lock().unwrap() = devices;
+        rig.session.check_setup();
+        let before = output.written().len();
+        let line = translated_line(&rig, 0);
+        wait_written(&output, before + SENTENCE_SAMPLES);
+        output.take_all();
+        assert_eq!(
+            states_of(&rig, &line, 2),
+            [VoiceStatus::Pending, VoiceStatus::Started]
+        );
+    }
+    assert_eq!(asked_headphones(&rig), ["Phones"]);
+    assert!(!output.closed());
+    assert!(rig.events.banners().is_empty());
+}
+
+#[test]
+fn a_stopped_voice_warns_once_and_next_start_reloads() {
+    use VoiceStatus::{NotSpoken, Pending, Started};
+    let rig = Rig::new();
+    let first = vec![0.5; SENTENCE_SAMPLES];
+    let second = vec![-0.5; SENTENCE_SAMPLES];
+    rig.fake.voice.script.lock().unwrap().extend([
+        VoiceScript::Sound(first.clone()),
+        VoiceScript::Sound(second.clone()),
+        VoiceScript::Panic,
+    ]);
+    // One sentence plays and the next one is ready when the voice stops.
+    let (playing, output) = playing_sentence(&rig);
+    let ready = translated_line(&rig, 0);
+    until("the next sentence is made", || {
+        voice_calls_returned(&rig) == 2
+    });
+    let at_panic = translated_line(&rig, 0);
+    assert_eq!(states_of(&rig, &at_panic, 2), [Pending, NotSpoken]);
+    let later = translated_line(&rig, 0);
+    assert_eq!(states_of(&rig, &later, 2), [Pending, NotSpoken]);
+    assert_eq!(output.written(), first, "the ready sentence waits");
+    // Both made sentences still play to their end, in order.
+    output.take_all();
+    wait_written(&output, 2 * SENTENCE_SAMPLES);
+    output.take_all();
+    assert_eq!(states_of(&rig, &ready, 2), [Pending, Started]);
+    assert_eq!(states_of(&rig, &playing, 2), [Pending, Started]);
+    assert_eq!(output.written(), [first, second].concat());
+    assert!(!output.closed());
+    assert_eq!(rig.events.banners(), [warning(VOICE_STOPPED)]);
+    assert_eq!(rig.fake.voice.call_count(), 3);
+    assert_eq!(rig.events.statuses(), [Starting, Running]);
+
+    rig.stop().unwrap();
+    rig.start().unwrap();
+    assert_eq!(rig.fake.loads.lock().unwrap().len(), 2);
+    translated_line(&rig, 1);
+    wait_written(&rig.fake.headphones(1), SENTENCE_SAMPLES);
+    assert_eq!(rig.fake.voice.call_count(), 4);
+    assert_eq!(rig.events.banners().len(), 1);
+}
+
+/// The screen holds one banner, so the later one replaces the earlier one
+/// (SPEC, known limits). Each criterion asks for its own banner once.
+#[test]
+fn a_voice_stop_after_a_lost_output_still_warns() {
+    let rig = Rig::new();
+    let _release = ReleaseOnDrop(&rig.fake.voice.hold);
+    rig.fake.voice.hold.hold();
+    rig.start().unwrap();
+    let line = translated_line(&rig, 0);
+    rig.fake.voice.hold.wait_for_arrival(1);
+    rig.fake.headphones(0).fail();
+    assert_eq!(
+        states_of(&rig, &line, 2),
+        [VoiceStatus::Pending, VoiceStatus::NotSpoken]
+    );
+    wait_for_banner(&rig);
+    rig.fake
+        .voice
+        .script
+        .lock()
+        .unwrap()
+        .push_back(VoiceScript::Panic);
+    rig.fake.voice.hold.release();
+    until("the second banner", || rig.events.banners().len() == 2);
+    settle();
+    assert_eq!(
+        rig.events.banners(),
+        [warning(HEADPHONES_LOST), warning(VOICE_STOPPED)]
+    );
+    assert_eq!(rig.events.voice_of(&line).len(), 2);
+}
+
+/// The end of a panicked player thread does not close the output by itself: the
+/// session still holds the closer.
+fn wait_closed(output: &Headphones) {
+    until("the output of the crashed player closes", || {
+        output.closed()
+    });
+}
+
+#[test]
+fn a_crashed_player_closes_the_output_and_reads_not_spoken() {
+    use VoiceStatus::{NotSpoken, Pending, Started};
+    let rig = Rig::new();
+    let _release = ReleaseOnDrop(&rig.fake.voice.hold);
+    let (playing, output) = playing_sentence(&rig);
+    let made = translated_line(&rig, 0);
+    until("the next sentence is made", || {
+        voice_calls_returned(&rig) == 2
+    });
+    rig.fake.voice.hold.hold();
+    let unmade = translated_line(&rig, 0);
+    rig.fake.voice.hold.wait_for_arrival(3);
+    output.panic_at_next_look();
+    wait_closed(&output);
+    // All three read it while the voice call of the last one still runs.
+    assert_eq!(states_of(&rig, &playing, 3), [Pending, Started, NotSpoken]);
+    assert_eq!(states_of(&rig, &made, 2), [Pending, NotSpoken]);
+    assert_eq!(states_of(&rig, &unmade, 2), [Pending, NotSpoken]);
+    wait_for_banner(&rig);
+    assert_eq!(voice_calls_returned(&rig), 2);
+    // A line that gets its English text now does not wait for that call.
+    let during = translated_line(&rig, 0);
+    assert_eq!(states_of(&rig, &during, 2), [Pending, NotSpoken]);
+    assert_eq!(voice_calls_returned(&rig), 2, "the call still runs");
+    rig.fake.voice.hold.release();
+    until("the held call returns", || voice_calls_returned(&rig) >= 3);
+    let later = translated_line(&rig, 0);
+    assert_eq!(states_of(&rig, &later, 2), [Pending, NotSpoken]);
+    settle();
+    assert_eq!(
+        rig.fake.voice.call_count(),
+        3,
+        "no voice call is made after the crash"
+    );
+    assert_eq!(rig.events.banners(), [warning(VOICE_STOPPED)]);
+    assert_eq!(rig.events.voice_of(&playing).len(), 3);
+    for line in [made, unmade, during, later] {
+        assert_eq!(rig.events.voice_of(&line).len(), 2, "once");
+    }
+    assert_eq!(output.written().len(), SENTENCE_SAMPLES);
+    assert_eq!(asked_headphones(&rig), ["Phones"]);
+    assert_eq!(rig.events.statuses(), [Starting, Running]);
+    assert!(rig.session.is_active());
+}
+
+#[test]
+fn a_crashed_player_keeps_the_delay_of_a_sentence_that_ended() {
+    use VoiceStatus::{NotSpoken, Pending, Started};
+    // `at_once`: one tick sees the first sound and the end of the sentence, and
+    // writes the next one.
+    for at_once in [false, true] {
+        let rig = Rig::new();
+        let _release = ReleaseOnDrop(&rig.fake.voice.hold);
+        rig.start().unwrap();
+        let ended = translated_line(&rig, 0);
+        let output = rig.fake.headphones(0);
+        wait_written(&output, SENTENCE_SAMPLES);
+        if !at_once {
+            output.take(1);
+            voice_of(&rig, &ended, 2);
+        }
+        let next = translated_line(&rig, 0);
+        until("the next sentence is made", || {
+            voice_calls_returned(&rig) == 2
+        });
+        // The third call starts after the next sentence was handed over.
+        rig.fake.voice.hold.hold();
+        translated_line(&rig, 0);
+        rig.fake.voice.hold.wait_for_arrival(3);
+        wait_for_ticks(&output);
+        output.take_all();
+        wait_written(&output, 2 * SENTENCE_SAMPLES);
+        output.panic_at_next_look();
+        wait_closed(&output);
+        assert_eq!(states_of(&rig, &next, 2), [Pending, NotSpoken], "{at_once}");
+        wait_for_banner(&rig);
+        assert_eq!(
+            states_of(&rig, &ended, 2),
+            [Pending, Started],
+            "at once: {at_once}"
+        );
+    }
+}
+
+#[test]
+fn a_crashed_player_keeps_the_delay_of_a_sentence_taken_after_its_last_reading() {
+    use VoiceStatus::{Pending, Started};
+    let rig = Rig::new();
+    let (line, output) = playing_sentence(&rig);
+    output.take_all_and_panic_at_next_look();
+    wait_closed(&output);
+    wait_for_banner(&rig);
+    assert_eq!(states_of(&rig, &line, 2), [Pending, Started]);
+}
+
+#[test]
+fn a_crashed_player_cuts_a_sentence_that_is_written_in_parts() {
+    use VoiceStatus::{NotSpoken, Pending, Started};
+    let rig = Rig::new();
+    rig.start().unwrap();
+    let output = rig.fake.headphones(0);
+    output.accept_at_most(SENTENCE_SAMPLES / 4);
+    let line = translated_line(&rig, 0);
+    wait_written(&output, SENTENCE_SAMPLES);
+    // The device is past the length of the last part and short of the end.
+    output.take(SENTENCE_SAMPLES - 1);
+    voice_of(&rig, &line, 2);
+    output.panic_at_next_look();
+    wait_closed(&output);
+    assert_eq!(states_of(&rig, &line, 3), [Pending, Started, NotSpoken]);
+}
+
+#[test]
+fn a_crashed_player_warns_once_and_the_next_start_speaks() {
+    use VoiceStatus::{NotSpoken, Pending, Started};
+    // The voice engine stops too, before or after the player.
+    for engine_first in [false, true] {
+        let rig = Rig::new();
+        let _release = ReleaseOnDrop(&rig.fake.voice.hold);
+        rig.fake
+            .voice
+            .script
+            .lock()
+            .unwrap()
+            .push_back(VoiceScript::Panic);
+        if !engine_first {
+            rig.fake.voice.hold.hold();
+        }
+        rig.start().unwrap();
+        let line = translated_line(&rig, 0);
+        rig.fake.voice.hold.wait_for_arrival(1);
+        if engine_first {
+            wait_for_banner(&rig);
+        }
+        let output = rig.fake.headphones(0);
+        output.panic_at_next_look();
+        wait_closed(&output);
+        wait_for_banner(&rig);
+        rig.fake.voice.hold.release();
+        until("the voice call returns", || voice_calls_returned(&rig) == 1);
+        settle();
+        assert_eq!(
+            rig.events.banners(),
+            [warning(VOICE_STOPPED)],
+            "engine first: {engine_first}"
+        );
+        assert_eq!(states_of(&rig, &line, 2), [Pending, NotSpoken]);
+
+        rig.stop().unwrap();
+        rig.start().unwrap();
+        let next = translated_line(&rig, 1);
+        let output = rig.fake.headphones(1);
+        wait_written(&output, SENTENCE_SAMPLES);
+        output.take(1);
+        assert_eq!(states_of(&rig, &next, 2), [Pending, Started]);
+        assert_eq!(rig.events.banners().len(), 1);
+    }
+
+    // A player that panics after the end of its session reports nothing.
+    let clock = Arc::new(PlayerClock::default());
+    let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+    let _voice = ReleaseOnDrop(&rig.fake.voice.hold);
+    let _player = ReleaseOnDrop(&clock.player);
+    held_mid_speech(&rig, &clock);
+    rig.stop().unwrap();
+    let at_end = rig.events.all();
+    clock.player_panics.store(true, Ordering::SeqCst);
+    clock.player.release();
+    until("the old player panics", || {
+        !clock.player_panics.load(Ordering::SeqCst)
+    });
+    settle();
+    assert_eq!(rig.events.all(), at_end);
+}
+
+#[test]
+fn a_panic_during_a_report_still_reads_not_spoken() {
+    use VoiceStatus::{NotSpoken, Pending, Started};
+    // `at_once`: the sentence also ends in the tick of its first sound.
+    for (during, at_once) in [
+        (ReportPanic::Voice(Started), false),
+        (ReportPanic::Voice(Started), true),
+        // The first report of a lost output.
+        (ReportPanic::Voice(NotSpoken), false),
+        // Sent while the chain holds its gate.
+        (ReportPanic::Latency, false),
+    ] {
+        let rig = Rig::new();
+        let _release = ReleaseOnDrop(&rig.fake.voice.hold);
+        rig.start().unwrap();
+        let first = translated_line(&rig, 0);
+        let output = rig.fake.headphones(0);
+        wait_written(&output, SENTENCE_SAMPLES);
+        rig.fake.voice.hold.hold();
+        let waiting = [translated_line(&rig, 0), translated_line(&rig, 0)];
+        rig.fake.voice.hold.wait_for_arrival(2);
+        rig.events.panic_at(during);
+        output.take(if at_once { SENTENCE_SAMPLES } else { 1 });
+        if during == ReportPanic::Voice(NotSpoken) {
+            voice_of(&rig, &first, 2);
+            output.fail();
+        }
+        let first_states: &[VoiceStatus] = if during == ReportPanic::Voice(Started) {
+            &[Pending, NotSpoken]
+        } else {
+            &[Pending, Started, NotSpoken]
+        };
+        for line in &waiting {
+            assert_eq!(states_of(&rig, line, 2), [Pending, NotSpoken], "{during:?}");
+        }
+        assert_eq!(
+            states_of(&rig, &first, first_states.len()),
+            first_states,
+            "{during:?}"
+        );
+        wait_for_banner(&rig);
+        assert!(output.closed(), "{during:?}");
+        // Captions, translation and the stop still work.
+        rig.fake.voice.hold.release();
+        let later = translated_line(&rig, 0);
+        assert_eq!(states_of(&rig, &later, 2), [Pending, NotSpoken]);
+        settle();
+        assert_eq!(rig.events.banners(), [warning(VOICE_STOPPED)], "{during:?}");
+        rig.stop().unwrap();
+        assert_eq!(rig.events.statuses(), [Starting, Running, Idle]);
+    }
+}
+
+#[test]
+fn stop_closes_the_output_before_it_returns() {
+    let clock = Arc::new(PlayerClock::default());
+    let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+    let _voice = ReleaseOnDrop(&rig.fake.voice.hold);
+    let _player = ReleaseOnDrop(&clock.player);
+    let (_, output) = held_mid_speech(&rig, &clock);
+    assert!(!output.closed());
+    rig.stop().unwrap();
+    assert!(output.closed(), "closed before the stop returns");
+    assert_eq!(
+        voice_calls_returned(&rig),
+        1,
+        "the stop does not wait for the voice call"
+    );
+    assert_eq!(output.written().len(), SENTENCE_SAMPLES);
+}
+
+#[test]
+fn no_voice_event_follows_the_end() {
+    for by_itself in [false, true] {
+        let rig = Rig::new();
+        let _release = ReleaseOnDrop(&rig.fake.voice.hold);
+        let (playing, output) = playing_sentence(&rig);
+        rig.fake.voice.hold.hold();
+        let waiting = translated_line(&rig, 0);
+        rig.fake.voice.hold.wait_for_arrival(2);
+        if by_itself {
+            rig.fake.feed(0).fail();
+            wait_for_banner(&rig);
+        } else {
+            rig.stop().unwrap();
+        }
+        let at_end = rig.events.all();
+        assert_eq!(rig.events.statuses().last(), Some(&Idle));
+        // Whatever could still report happens now.
+        output.take_all();
+        rig.fake.voice.hold.release();
+        until("the held call returns", || voice_calls_returned(&rig) == 2);
+        settle();
+        assert_eq!(rig.events.all(), at_end, "by itself: {by_itself}");
+        assert_eq!(rig.events.voice_of(&playing).len(), 2);
+        assert_eq!(rig.events.voice_of(&waiting), [PENDING]);
+    }
+}
+
+#[test]
+fn a_session_that_ends_by_itself_closes_the_output_before_idle() {
+    for failure in ["source", "detector"] {
+        let clock = Arc::new(PlayerClock::default());
+        let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+        let _voice = ReleaseOnDrop(&rig.fake.voice.hold);
+        let _player = ReleaseOnDrop(&clock.player);
+        let (_, output) = held_mid_speech(&rig, &clock);
+        if failure == "source" {
+            rig.fake.feed(0).fail();
+            // The time of the next check of the source.
+            clock.now.set(1_000);
+        } else {
+            *rig.fake.engines.detector.lock().unwrap() = Mode::Fail;
+            rig.fake.feed(0).utterance();
+        }
+        wait_for_banner(&rig);
+        let journal = rig.fake.journal.all();
+        let at = |entry: &str| journal.iter().position(|seen| seen == entry);
+        let closed = at("headphones closed").expect("the output is closed");
+        assert!(
+            closed < at("status Idle").unwrap(),
+            "{failure}: {journal:?}"
+        );
+        assert!(output.closed());
+    }
+}
+
+/// The page-load handler (`navigation.rs`) stops an active session with this
+/// call and returns after it.
+#[test]
+fn a_page_load_closes_the_output() {
+    let clock = Arc::new(PlayerClock::default());
+    let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+    let _voice = ReleaseOnDrop(&rig.fake.voice.hold);
+    let _player = ReleaseOnDrop(&clock.player);
+    let (waiting, output) = held_mid_speech(&rig, &clock);
+    assert!(rig.session.is_active());
+    rig.session.stop(&rig.events).unwrap();
+    assert!(output.closed());
+    assert_eq!(rig.fake.open_captures(), 0);
+    clock.player.release();
+    rig.fake.voice.hold.release();
+    until("the held call returns", || voice_calls_returned(&rig) == 2);
+    settle();
+    assert_eq!(output.written().len(), SENTENCE_SAMPLES);
+    assert_eq!(rig.events.voice_of(&waiting), [PENDING]);
+}
+
+#[test]
+fn a_start_that_fails_or_stops_after_the_output_opened_closes_it() {
+    // Stopped while the output opens.
+    let rig = Rig::new();
+    rig.fake.headphone_gate.hold();
+    thread::scope(|scope| {
+        let _release = ReleaseOnDrop(&rig.fake.headphone_gate);
+        let held = scope.spawn(|| rig.start());
+        rig.fake.headphone_gate.wait_for_arrival(1);
+        rig.stop().unwrap();
+        rig.fake.headphone_gate.release();
+        assert_eq!(refusal(held.join().unwrap()).0, ErrorCode::NoMeeting);
+    });
+    assert!(rig.fake.headphones(0).closed(), "stopped");
+    assert_eq!(rig.fake.open_captures(), 0);
+    assert!(!rig.events.statuses().contains(&Running));
+
+    // Fails after the output opened: the first reading of the clock is in the
+    // start of the chain.
+    let clock = Arc::new(PlayerClock::default());
+    let rig = Rig::timed(Arc::clone(&clock) as Arc<dyn Clock>);
+    clock.panic_once.store(true, Ordering::SeqCst);
+    let start = panic::catch_unwind(AssertUnwindSafe(|| rig.start()));
+    assert!(start.is_err());
+    assert!(rig.fake.headphones(0).closed(), "failed");
+    assert!(!active(&rig));
+    assert_eq!(rig.events.statuses(), [Starting, Idle]);
+    rig.start().unwrap();
+    assert!(!rig.fake.headphones(1).closed());
 }

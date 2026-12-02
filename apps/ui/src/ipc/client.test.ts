@@ -542,7 +542,7 @@ describe("start gate, layer 2: per-meeting checks (D-44)", () => {
     });
   });
 
-  it("headphones fail when not confirmed, because the mock output is the built-in speakers", async () => {
+  it("headphones fail when not confirmed, although the mock output counts as headphones", async () => {
     const { client } = ready();
     await expect(client.startMeeting(startArgs({ checks: checks(false, true) }))).rejects.toEqual({
       code: "START_CHECK_FAILED",

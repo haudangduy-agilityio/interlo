@@ -242,7 +242,7 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
   /** The failed per-meeting checks, in the contract's fixed order. */
   function failedChecks(args: StartMeetingArgs): StartCheckId[] {
     const failed: StartCheckId[] = [];
-    // The mock's output device is always the built-in speakers.
+    // The mock's output device always counts as headphones, so only the tick decides this check.
     if (args.checks?.headphonesConfirmed !== true) failed.push("headphones");
     if (args.checks?.meetingMicConfirmed !== true) failed.push("meetingMic");
     if (typeof args.meetingAppId !== "string" || args.meetingAppId.trim().length === 0)
@@ -298,7 +298,7 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
       queueMicrotask(() => {
         emit("meeting://status", { state: "starting" });
         emit("meeting://status", { state: "running" });
-        emit("meeting://latency", { p50Ms: 420, p95Ms: 780, target: null });
+        emit("meeting://latency", { p50Ms: 420, p95Ms: 780, target: null, voice: null });
       });
       setTimeout(() => {
         if (runningMeetingId !== meetingId) return;

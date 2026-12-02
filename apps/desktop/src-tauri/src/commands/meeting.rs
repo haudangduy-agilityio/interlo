@@ -488,7 +488,7 @@ mod tests {
             &state,
             &ready_status(),
             &start_args("both"),
-            &speakers(),
+            &SAMPLE,
             "m1".into(),
             &rec,
         )

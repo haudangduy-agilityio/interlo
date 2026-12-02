@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+audio-io = { path = "../audio-io" }
 thiserror = { workspace = true }
 wsola = "=0.3.0"
 

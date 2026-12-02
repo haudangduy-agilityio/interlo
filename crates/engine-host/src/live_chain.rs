@@ -1,22 +1,26 @@
-//! The speech chain of one session: samples in, captions out.
+//! The speech chain of one session: samples in, captions and their voice out.
 //!
-//! Three worker threads. The reader takes samples from the source, runs the voice
+//! Four worker threads. The reader takes samples from the source, runs the voice
 //! activity detector, builds spans and checks for source failure. Recognition
 //! emits captions and queues their text; translation processes that queue in
-//! order. Slow engines do not block the reader. Waiting spans have no fixed bound.
+//! order and queues each English line; the voice thread makes the sound of those
+//! lines in order. Slow engines do not block the reader, and a slow voice does
+//! not hold back text. Waiting spans and lines have no fixed bound.
 //!
 //! Every call of the sink happens under one gate lock, and `stop` closes the
 //! gate under that lock: nothing is sent after `stop` returns, and `stop` does
 //! not wait for a running engine call. `ChainSink` states what a sink must
 //! not do.
 //!
-//! The chain opens no connection, writes no file and logs no sentence text.
+//! The chain opens no connection, writes no file, logs no sentence text and
+//! keeps no sound that it has passed on or dropped.
 
 use crate::error::EngineError;
 use crate::live_translate::{self, TranslationJob};
+use crate::live_voice::{self, VoiceJob};
 use crate::registry::EngineRegistry;
 use crate::speech_events::{SpeechConfig, SpeechDetector, FRAME_SAMPLES};
-use crate::traits::{Recognizer, Translator, Vad};
+use crate::traits::{Recognizer, Synthesizer, Translator, Vad};
 use crate::utterance::{Span, SpanBuilder};
 use meeting_core::policy::PrivacyPolicy;
 use std::collections::VecDeque;
@@ -82,6 +86,8 @@ pub struct Caption {
 pub struct Latency {
     pub source: Percentiles,
     pub target: Option<Percentiles>,
+    /// The delay of the voice. Absent before the first voice delay.
+    pub voice: Option<Percentiles>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +100,7 @@ pub struct Percentiles {
 pub(super) struct LatencySamples {
     source: Vec<u64>,
     target: Vec<u64>,
+    voice: Vec<u64>,
 }
 
 impl LatencySamples {
@@ -107,10 +114,16 @@ impl LatencySamples {
         self.snapshot()
     }
 
+    fn add_voice(&mut self, delay_ms: u64) -> Latency {
+        insert_delay(&mut self.voice, delay_ms);
+        self.snapshot()
+    }
+
     fn snapshot(&self) -> Latency {
         Latency {
             source: percentiles(&self.source),
             target: (!self.target.is_empty()).then(|| percentiles(&self.target)),
+            voice: (!self.voice.is_empty()).then(|| percentiles(&self.voice)),
         }
     }
 }
@@ -147,22 +160,42 @@ pub enum TranslationOutcome {
 pub enum ChainEnd {
     /// The source reported a failure.
     SourceLost,
-    /// The detector or recognizer failed, or a non-translation worker panicked.
-    /// The caller drops the engines.
+    /// The detector or recognizer failed, or a worker panicked outside a
+    /// translation or voice call. The caller drops the engines.
     Failed,
 }
 
 /// Receives what one session produces. The calls run one at a time under the
 /// gate of the session: a sink must not block, must not panic and must not call
-/// `stop` from inside one of them.
+/// `stop` or `record_voice` from inside one of them.
+///
+/// A `translation` with a `Done` outcome leaves its line waiting for the voice.
+/// Exactly one `speech` or `speech_failed` of that line follows, in the order of
+/// the lines, unless the session ends first. No other line gets one.
 pub trait ChainSink: Send {
+    /// From the recognition thread.
     fn caption(&mut self, caption: Caption);
+    /// From the recognition thread, the translation thread or the thread that
+    /// calls `record_voice`.
     fn latency(&mut self, latency: Latency);
+    /// From the translation thread.
     fn translation(&mut self, translation: Translation);
+    /// From the translation thread.
     fn translation_stopped(&mut self);
-    /// One span could not be recognized, also at the second call.
+    /// One span could not be recognized, also at the second call. From the
+    /// recognition thread.
     fn recognition_failed(&mut self);
-    /// The chain ended by itself. No call follows this one.
+    /// The sound of one line: mono samples at the rate of the synthesizer.
+    /// `ended_ms` is the time of the chain clock at the end of speech, or at the
+    /// cut. From the voice thread.
+    fn speech(&mut self, line_id: u64, ended_ms: u64, samples: Vec<f32>);
+    /// This line is not spoken. From the voice thread.
+    fn speech_failed(&mut self, line_id: u64);
+    /// The voice engine stopped working. Comes once, before the `speech_failed`
+    /// of the line that found it. From the voice thread.
+    fn voice_stopped(&mut self);
+    /// The chain ended by itself. No call follows this one. From the worker
+    /// thread that met the end.
     fn ended(&mut self, end: ChainEnd);
 }
 
@@ -172,6 +205,7 @@ pub struct Engines {
     detector: Mutex<EngineRegistry>,
     recognizer: Mutex<EngineRegistry>,
     pub(super) translator: Mutex<EngineRegistry>,
+    pub(super) synthesizer: Mutex<EngineRegistry>,
     pub(super) policy: Arc<RwLock<PrivacyPolicy>>,
 }
 
@@ -181,21 +215,25 @@ impl Engines {
         vad: Box<dyn Vad>,
         recognizer: Box<dyn Recognizer>,
         translator: Box<dyn Translator>,
+        synthesizer: Box<dyn Synthesizer>,
         policy: Arc<RwLock<PrivacyPolicy>>,
     ) -> Result<Self, EngineError> {
         let mut detectors = EngineRegistry::new();
         let mut recognizers = EngineRegistry::new();
         let mut translators = EngineRegistry::new();
+        let mut synthesizers = EngineRegistry::new();
         {
             let rules = read(&policy);
             detectors.set_vad(vad, &rules)?;
             recognizers.set_recognizer(recognizer, &rules)?;
             translators.set_translator(translator, &rules)?;
+            synthesizers.set_synthesizer(synthesizer, &rules)?;
         }
         Ok(Self {
             detector: Mutex::new(detectors),
             recognizer: Mutex::new(recognizers),
             translator: Mutex::new(translators),
+            synthesizer: Mutex::new(synthesizers),
             policy,
         })
     }
@@ -207,6 +245,7 @@ impl Engines {
         self.detector.is_poisoned()
             || self.recognizer.is_poisoned()
             || self.translator.is_poisoned()
+            || self.synthesizer.is_poisoned()
     }
 }
 
@@ -254,7 +293,7 @@ impl<T> WorkQueue<T> {
         }
     }
 
-    fn push(&self, item: T, closed: &AtomicBool) -> bool {
+    pub(super) fn push(&self, item: T, closed: &AtomicBool) -> bool {
         let mut items = lock(&self.items);
         if closed.load(Ordering::SeqCst) {
             return false;
@@ -291,13 +330,16 @@ impl<T> WorkQueue<T> {
     }
 }
 
-/// State shared by the three workers and the owner of the session.
+/// State shared by the four workers and the owner of the session.
 pub(super) struct Shared {
     /// Written only to close, and under the gate lock by `stop` and `end`.
     pub(super) closed: AtomicBool,
     gate: Mutex<Box<dyn ChainSink>>,
     queue: WorkQueue<Waiting>,
     pub(super) translations: WorkQueue<TranslationJob>,
+    pub(super) voices: WorkQueue<VoiceJob>,
+    /// Set once and never cleared: this session makes no further voice call.
+    pub(super) voice_off: AtomicBool,
     pending: AtomicUsize,
     pub(super) latency: Mutex<LatencySamples>,
 }
@@ -305,6 +347,10 @@ pub(super) struct Shared {
 impl Shared {
     pub(super) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn is_voice_off(&self) -> bool {
+        self.voice_off.load(Ordering::SeqCst)
     }
 
     /// Call the sink, unless the session is closed.
@@ -339,10 +385,12 @@ impl Shared {
         self.drop_queued();
     }
 
-    /// Free the audio of the waiting spans and wake the recognition thread.
+    /// Free the audio of the waiting spans and the text of the waiting lines,
+    /// and wake the threads that wait for them.
     fn drop_queued(&self) {
         self.pending.fetch_sub(self.queue.clear(), Ordering::SeqCst);
         self.translations.clear();
+        self.voices.clear();
     }
 
     fn add(&self, waiting: Waiting) {
@@ -523,7 +571,8 @@ pub struct LiveChain {
 }
 
 impl LiveChain {
-    /// Start the reader, recognition and translation threads of one session.
+    /// Start the reader, recognition, translation and voice threads of one
+    /// session.
     pub fn start(
         source: Box<dyn FrameSource>,
         engines: Arc<Engines>,
@@ -536,6 +585,8 @@ impl LiveChain {
                 gate: Mutex::new(sink),
                 queue: WorkQueue::new(),
                 translations: WorkQueue::new(),
+                voices: WorkQueue::new(),
+                voice_off: AtomicBool::new(false),
                 pending: AtomicUsize::new(0),
                 latency: Mutex::new(LatencySamples::default()),
             }),
@@ -547,6 +598,10 @@ impl LiveChain {
             guarded(&shared, || {
                 recognize_spans(&shared, &recognizer_engines, recognizer_clock.as_ref())
             });
+        })?;
+        let (shared, voice_engines) = (Arc::clone(&chain.shared), Arc::clone(&engines));
+        spawn("live-voice", move || {
+            guarded(&shared, || live_voice::run(&shared, &voice_engines));
         })?;
         let (shared, translator_engines) = (Arc::clone(&chain.shared), Arc::clone(&engines));
         let translator_clock = Arc::clone(&clock);
@@ -567,7 +622,7 @@ impl LiveChain {
     }
 
     /// End the session. Nothing is sent after this call returns. Waiting spans
-    /// are dropped; a running engine call is not waited for.
+    /// and lines are dropped; a running engine call is not waited for.
     pub fn stop(&self) {
         self.shared.close();
     }
@@ -579,6 +634,25 @@ impl LiveChain {
         // No gate lock here: the caller may hold a lock that the sink takes.
         self.shared.closed.store(true, Ordering::SeqCst);
         self.shared.drop_queued();
+    }
+
+    /// Make no further voice call in this session, for example after the output
+    /// is lost. Every line that has no sound yet gets `speech_failed`; the lines
+    /// behind a running call get it when that call returns. Takes no lock, so
+    /// any thread may call it.
+    pub fn voice_off(&self) {
+        self.shared.voice_off.store(true, Ordering::SeqCst);
+    }
+
+    /// Add the voice delay of a sentence whose first sample the output has
+    /// taken, and send the latency report. Does nothing once the session is
+    /// closed. It calls the sink on this thread and waits for a running sink
+    /// call: never call it from inside one, or under a lock that the sink takes.
+    pub fn record_voice(&self, delay_ms: u64) {
+        self.shared.send(|sink| {
+            let latency = lock(&self.shared.latency).add_voice(delay_ms);
+            sink.latency(latency);
+        });
     }
 
     /// Spans that wait for the recognizer or are in its call.
@@ -609,18 +683,18 @@ pub(super) fn nearest_rank(sorted: &[u64], percent: usize) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::traits::{Engine, Recognition, Translator};
+    use crate::traits::{Engine, Recognition, Synthesizer, Translator};
     use meeting_core::policy::Provider;
     use meeting_core::protocol::Language;
     use std::sync::mpsc::{channel, Receiver, Sender};
 
     /// The longest a test waits for the chain before it fails.
-    const WAIT: Duration = Duration::from_secs(5);
+    pub(crate) const WAIT: Duration = Duration::from_secs(5);
 
     /// Wait until `ready` is true.
-    fn until(what: &str, ready: impl Fn() -> bool) {
+    pub(crate) fn until(what: &str, ready: impl Fn() -> bool) {
         let started = Instant::now();
         while !ready() {
             assert!(started.elapsed() < WAIT, "timed out: {what}");
@@ -629,10 +703,10 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct TestClock(AtomicU64);
+    pub(crate) struct TestClock(AtomicU64);
 
     impl TestClock {
-        fn set(&self, now_ms: u64) {
+        pub(crate) fn set(&self, now_ms: u64) {
             self.0.store(now_ms, Ordering::SeqCst);
         }
     }
@@ -655,10 +729,10 @@ mod tests {
 
     /// The microphone of a test: the test pushes samples, the chain reads them.
     #[derive(Clone, Default)]
-    struct Feed(Arc<Mutex<FeedState>>);
+    pub(crate) struct Feed(Arc<Mutex<FeedState>>);
 
     impl Feed {
-        fn push(&self, samples: &[f32]) {
+        pub(crate) fn push(&self, samples: &[f32]) {
             let mut state = self.0.lock().unwrap();
             state.waiting.extend(samples.iter().copied());
             state.pushed += samples.len();
@@ -683,7 +757,7 @@ mod tests {
 
         /// Wait until the reader has handled every pushed sample and has come
         /// back for more, `rounds` times.
-        fn settle(&self, rounds: u64) {
+        pub(crate) fn settle(&self, rounds: u64) {
             until("the samples are read", || self.all_read());
             let seen = self.empty_reads();
             until("the reader comes back", || {
@@ -767,19 +841,19 @@ mod tests {
 
     /// One call that the recognizer received.
     #[derive(Debug, Clone, Copy, PartialEq)]
-    struct Call {
+    pub(crate) struct Call {
         /// The first sample of the span that is not zero: it names the utterance.
-        level: f32,
-        samples: usize,
+        pub(crate) level: f32,
+        pub(crate) samples: usize,
     }
 
-    enum Reply {
+    pub(crate) enum Reply {
         Text(&'static str),
         Fail,
         Panic,
     }
 
-    enum TranslationReply {
+    pub(crate) enum TranslationReply {
         Ok(&'static str),
         Err,
         Panic,
@@ -860,24 +934,31 @@ mod tests {
 
     /// What the sink of one session received, in order.
     #[derive(Debug, Clone, PartialEq)]
-    enum Sent {
+    pub(crate) enum Sent {
         Caption(Caption),
         Latency(Latency),
         Translation(Translation),
         TranslationStopped,
         RecognitionFailed,
+        Speech {
+            line_id: u64,
+            ended_ms: u64,
+            samples: Vec<f32>,
+        },
+        SpeechFailed(u64),
+        VoiceStopped,
         Ended(ChainEnd),
     }
 
     #[derive(Clone, Default)]
-    struct Recorder(Arc<Mutex<Vec<Sent>>>);
+    pub(crate) struct Recorder(Arc<Mutex<Vec<Sent>>>);
 
     impl Recorder {
-        fn all(&self) -> Vec<Sent> {
+        pub(crate) fn all(&self) -> Vec<Sent> {
             self.0.lock().unwrap().clone()
         }
 
-        fn captions(&self) -> Vec<Caption> {
+        pub(crate) fn captions(&self) -> Vec<Caption> {
             self.all()
                 .into_iter()
                 .filter_map(|sent| match sent {
@@ -927,14 +1008,74 @@ mod tests {
             self.0.lock().unwrap().push(Sent::RecognitionFailed);
         }
 
+        fn speech(&mut self, line_id: u64, ended_ms: u64, samples: Vec<f32>) {
+            self.0.lock().unwrap().push(Sent::Speech {
+                line_id,
+                ended_ms,
+                samples,
+            });
+        }
+
+        fn speech_failed(&mut self, line_id: u64) {
+            self.0.lock().unwrap().push(Sent::SpeechFailed(line_id));
+        }
+
+        fn voice_stopped(&mut self) {
+            self.0.lock().unwrap().push(Sent::VoiceStopped);
+        }
+
         fn ended(&mut self, end: ChainEnd) {
             self.0.lock().unwrap().push(Sent::Ended(end));
         }
     }
 
+    pub(crate) enum VoiceReply {
+        Ok(Vec<f32>),
+        Err,
+        Panic,
+    }
+
+    /// A synthesizer that reports each call and then waits for the test's answer.
+    struct HeldSynthesizer {
+        provider: Provider,
+        calls: Sender<String>,
+        replies: Receiver<VoiceReply>,
+        count: Arc<AtomicUsize>,
+        finished: Sender<()>,
+    }
+
+    impl Engine for HeldSynthesizer {
+        fn provider(&self) -> &Provider {
+            &self.provider
+        }
+    }
+
+    impl Synthesizer for HeldSynthesizer {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+
+        fn synthesize(&mut self, text: &str, language: Language) -> Result<Vec<f32>, EngineError> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            let _ = self.calls.send(format!("{language:?}:{text}"));
+            let reply = self.replies.recv_timeout(WAIT);
+            let _ = self.finished.send(());
+            match reply {
+                Ok(VoiceReply::Ok(samples)) => Ok(samples),
+                Ok(VoiceReply::Panic) => panic!("scripted voice panic"),
+                Ok(VoiceReply::Err) | Err(_) => Err(EngineError::Backend("scripted".into())),
+            }
+        }
+    }
+
+    /// True once every worker thread of the session has returned.
+    pub(crate) fn workers_done(chain: &LiveChain) -> bool {
+        Arc::strong_count(&chain.shared) == 1
+    }
+
     /// Engines of a test with the handles that steer them.
-    struct Rig {
-        engines: Arc<Engines>,
+    pub(crate) struct Rig {
+        pub(crate) engines: Arc<Engines>,
         detector: Arc<Mutex<Detector>>,
         detector_calls: Arc<Mutex<Vec<bool>>>,
         calls: Receiver<Call>,
@@ -944,11 +1085,15 @@ mod tests {
         translation_replies: Sender<TranslationReply>,
         translator_count: Arc<AtomicUsize>,
         translation_finished: Receiver<()>,
-        clock: Arc<TestClock>,
+        voice_calls: Receiver<String>,
+        voice_replies: Sender<VoiceReply>,
+        pub(crate) voice_count: Arc<AtomicUsize>,
+        pub(crate) voice_finished: Receiver<()>,
+        pub(crate) clock: Arc<TestClock>,
     }
 
     impl Rig {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let detector = Arc::new(Mutex::new(Detector::Work));
             let detector_calls = Arc::new(Mutex::new(Vec::new()));
             let (call_sender, calls) = channel();
@@ -958,6 +1103,10 @@ mod tests {
             let (translation_replies, translation_receiver) = channel();
             let translator_count = Arc::new(AtomicUsize::new(0));
             let (finished_sender, translation_finished) = channel();
+            let (voice_sender, voice_calls) = channel();
+            let (voice_replies, voice_receiver) = channel();
+            let voice_count = Arc::new(AtomicUsize::new(0));
+            let (voice_finished_sender, voice_finished) = channel();
             let engines = Engines::new(
                 Box::new(LevelVad {
                     provider: Provider::local("level-vad"),
@@ -977,6 +1126,13 @@ mod tests {
                     count: Arc::clone(&translator_count),
                     finished: finished_sender,
                 }),
+                Box::new(HeldSynthesizer {
+                    provider: Provider::local("held-synthesizer"),
+                    calls: voice_sender,
+                    replies: voice_receiver,
+                    count: Arc::clone(&voice_count),
+                    finished: voice_finished_sender,
+                }),
                 Arc::new(RwLock::new(PrivacyPolicy::local_only())),
             )
             .unwrap();
@@ -991,11 +1147,15 @@ mod tests {
                 translation_replies,
                 translator_count,
                 translation_finished,
+                voice_calls,
+                voice_replies,
+                voice_count,
+                voice_finished,
                 clock: Arc::new(TestClock::default()),
             }
         }
 
-        fn session(&self) -> (LiveChain, Feed, Recorder) {
+        pub(crate) fn session(&self) -> (LiveChain, Feed, Recorder) {
             let feed = Feed::default();
             let recorder = Recorder::default();
             let clock = Arc::clone(&self.clock) as Arc<dyn Clock>;
@@ -1009,23 +1169,23 @@ mod tests {
             (chain, feed, recorder)
         }
 
-        fn next_call(&self) -> Call {
+        pub(crate) fn next_call(&self) -> Call {
             self.calls
                 .recv_timeout(WAIT)
                 .expect("the recognizer is not called")
         }
 
-        fn answer(&self, reply: Reply) {
+        pub(crate) fn answer(&self, reply: Reply) {
             self.replies.send(reply).unwrap();
         }
 
-        fn next_translation(&self) -> String {
+        pub(crate) fn next_translation(&self) -> String {
             self.translation_calls
                 .recv_timeout(WAIT)
                 .expect("translator was not called")
         }
 
-        fn answer_translation(&self, reply: TranslationReply) {
+        pub(crate) fn answer_translation(&self, reply: TranslationReply) {
             self.translation_replies.send(reply).unwrap();
         }
 
@@ -1033,6 +1193,21 @@ mod tests {
             self.translation_finished
                 .recv_timeout(WAIT)
                 .expect("translator call did not return");
+        }
+
+        pub(crate) fn next_voice_call(&self) -> String {
+            self.voice_calls
+                .recv_timeout(WAIT)
+                .expect("the synthesizer is not called")
+        }
+
+        /// No synthesizer call waits to be taken.
+        pub(crate) fn no_voice_call(&self) -> bool {
+            self.voice_calls.try_recv().is_err()
+        }
+
+        pub(crate) fn answer_voice(&self, reply: VoiceReply) {
+            self.voice_replies.send(reply).unwrap();
         }
 
         /// The next call is for the utterance `level`; answer it.
@@ -1044,7 +1219,7 @@ mod tests {
 
     /// Silence, then `frames` frames of speech at `level`, then enough silence
     /// to end it.
-    fn utterance(level: f32, frames: usize) -> Vec<f32> {
+    pub(crate) fn utterance(level: f32, frames: usize) -> Vec<f32> {
         let mut samples = vec![0.0; 10 * FRAME_SAMPLES];
         samples.extend(vec![level; frames * FRAME_SAMPLES]);
         samples.extend(vec![0.0; 8 * FRAME_SAMPLES]);
@@ -1266,6 +1441,7 @@ mod tests {
             Box::new(Mock::new(true)),
             Box::new(remote_recognizer),
             Box::new(Mock::new(String::new())),
+            Box::new(Mock::new(Vec::<f32>::new())),
             Arc::clone(&policy),
         );
         assert!(matches!(result, Err(EngineError::Denied { .. })));
@@ -1275,12 +1451,13 @@ mod tests {
             Box::new(remote_detector),
             Box::new(Mock::new(text())),
             Box::new(Mock::new(String::new())),
+            Box::new(Mock::new(Vec::<f32>::new())),
             policy,
         );
         assert!(matches!(result, Err(EngineError::Denied { .. })));
     }
 
-    fn translation_events(sink: &Recorder) -> Vec<Translation> {
+    pub(crate) fn translation_events(sink: &Recorder) -> Vec<Translation> {
         sink.all()
             .into_iter()
             .filter_map(|event| match event {
@@ -1290,7 +1467,7 @@ mod tests {
             .collect()
     }
 
-    fn recognize(rig: &Rig, feed: &Feed, level: f32, text: &'static str) {
+    pub(crate) fn recognize(rig: &Rig, feed: &Feed, level: f32, text: &'static str) {
         feed.push(&utterance(level, 10));
         assert_eq!(rig.next_call().level, level);
         rig.answer(Reply::Text(text));
@@ -1439,7 +1616,8 @@ mod tests {
                         p50_ms: 10,
                         p95_ms: 10
                     },
-                    target: None
+                    target: None,
+                    voice: None
                 },
                 Latency {
                     source: Percentiles {
@@ -1449,7 +1627,8 @@ mod tests {
                     target: Some(Percentiles {
                         p50_ms: 30,
                         p95_ms: 30
-                    })
+                    }),
+                    voice: None
                 },
                 Latency {
                     source: Percentiles {
@@ -1459,7 +1638,8 @@ mod tests {
                     target: Some(Percentiles {
                         p50_ms: 30,
                         p95_ms: 30
-                    })
+                    }),
+                    voice: None
                 },
                 Latency {
                     source: Percentiles {
@@ -1469,7 +1649,8 @@ mod tests {
                     target: Some(Percentiles {
                         p50_ms: 30,
                         p95_ms: 30
-                    })
+                    }),
+                    voice: None
                 },
                 Latency {
                     source: Percentiles {
@@ -1479,7 +1660,8 @@ mod tests {
                     target: Some(Percentiles {
                         p50_ms: 30,
                         p95_ms: 90
-                    })
+                    }),
+                    voice: None
                 },
             ]
         );
@@ -1774,6 +1956,7 @@ mod tests {
                 detected: Language::Vi,
             })),
             Box::new(Mock::new(String::new()).remote("remote-translator")),
+            Box::new(Mock::new(Vec::<f32>::new())),
             Arc::new(RwLock::new(PrivacyPolicy::local_only())),
         );
         assert!(
@@ -1842,6 +2025,10 @@ mod tests {
         fn translation_stopped(&mut self) {}
 
         fn recognition_failed(&mut self) {}
+
+        fn speech(&mut self, _line_id: u64, _ended_ms: u64, _samples: Vec<f32>) {}
+        fn speech_failed(&mut self, _line_id: u64) {}
+        fn voice_stopped(&mut self) {}
 
         fn ended(&mut self, _end: ChainEnd) {}
     }

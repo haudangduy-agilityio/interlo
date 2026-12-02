@@ -37,14 +37,19 @@ describe("LiveView: start meeting refused by setup", () => {
     expect(empty).toContain("Waiting for latency data.");
     const sourceOnly = sessionReducer(running, {
       type: "latency",
-      event: { p50Ms: 450, p95Ms: 900, target: null },
+      event: { p50Ms: 450, p95Ms: 900, target: null, voice: null },
     });
     const waiting = renderToStaticMarkup(<LiveView {...props(sourceOnly)} />);
     expect(waiting).toContain("Vietnamese latency: median 450 ms, 95th percentile 900 ms.");
     expect(waiting).toContain("English latency: waiting for data.");
     const translated = sessionReducer(sourceOnly, {
       type: "latency",
-      event: { p50Ms: 450, p95Ms: 900, target: { p50Ms: 1200, p95Ms: 2400 } },
+      event: {
+        p50Ms: 450,
+        p95Ms: 900,
+        target: { p50Ms: 1200, p95Ms: 2400 },
+        voice: null,
+      },
     });
     const both = renderToStaticMarkup(<LiveView {...props(translated)} />);
     expect(both).toContain("Vietnamese latency: median 450 ms, 95th percentile 900 ms.");
@@ -127,7 +132,12 @@ describe("LiveView states", () => {
     });
     session = sessionReducer(session, {
       type: "latency",
-      event: { p50Ms: 420, p95Ms: 780, target: { p50Ms: 900, p95Ms: 1800 } },
+      event: {
+        p50Ms: 420,
+        p95Ms: 780,
+        target: { p50Ms: 900, p95Ms: 1800 },
+        voice: null,
+      },
     });
     const html = renderToStaticMarkup(<LiveView {...props(session)} />);
     expect(html).toContain("We can ship this on Friday.");

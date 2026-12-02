@@ -1,9 +1,25 @@
 import type { Caption } from "../protocol";
 import type { StartFailure } from "./startOutcome";
-import type { BannerEvent, CaptionEvent, Direction, LatencyEvent, MeetingRunState } from "./types";
+import type {
+  BannerEvent,
+  CaptionEvent,
+  Direction,
+  LatencyEvent,
+  MeetingRunState,
+  VoiceEvent,
+  VoiceStatus,
+} from "./types";
+
+/** The English voice of a line. Only a started voice has a delay. */
+export type LineVoice =
+  { status: "started"; delayMs: number } | { status: Exclude<VoiceStatus, "started"> };
 
 /** A line of the session: the caption and, when a caption event made it, that event's delay. */
-export type SessionCaption = Caption & { delayMs?: number; targetDelayMs?: number };
+export type SessionCaption = Caption & {
+  delayMs?: number;
+  targetDelayMs?: number;
+  voice?: LineVoice;
+};
 
 /** Everything the live screen, subtitle bar and compact panel show about the running meeting. */
 export interface SessionState {
@@ -46,6 +62,7 @@ export type SessionAction =
   /** Caption events that arrived within one animation frame, oldest first. */
   | { type: "captions"; items: readonly { event: CaptionEvent; nowMs: number }[] }
   | { type: "latency"; event: LatencyEvent }
+  | { type: "voice"; event: VoiceEvent }
   | { type: "banner"; event: BannerEvent }
   | { type: "dismissBanner" }
   | { type: "muted"; direction: Direction; muted: boolean };
@@ -147,6 +164,35 @@ function withCaption(state: SessionState, event: CaptionEvent, nowMs: number): S
   return { ...state, captions: next };
 }
 
+/** A voice state replaces another only upwards, so a late or repeated event removes nothing. */
+const VOICE_RANK: Record<VoiceStatus, number> = { pending: 0, started: 1, notSpoken: 2 };
+
+function withVoice(state: SessionState, event: VoiceEvent): SessionState {
+  const index = state.captions.findIndex((c) => c.segmentId === event.lineId);
+  if (index === -1) return state;
+  const current = state.captions[index].voice;
+  if (current && VOICE_RANK[event.status] <= VOICE_RANK[current.status]) return state;
+  const voice: LineVoice =
+    event.status === "started"
+      ? { status: event.status, delayMs: event.delayMs }
+      : { status: event.status };
+  const captions = state.captions.slice();
+  captions[index] = { ...captions[index], voice };
+  return { ...state, captions };
+}
+
+/** The line as it stays after the session ends: nothing waits any more. */
+function atSessionEnd(caption: SessionCaption): SessionCaption {
+  const translating = caption.translationStatus === "pending";
+  const waitingForVoice = caption.voice?.status === "pending";
+  if (!translating && !waitingForVoice) return caption;
+  return {
+    ...caption,
+    ...(translating ? { translationStatus: null } : {}),
+    ...(waitingForVoice ? { voice: { status: "notSpoken" as const } } : {}),
+  };
+}
+
 export function sessionReducer(state: SessionState, action: SessionAction): SessionState {
   switch (action.type) {
     case "startRequested":
@@ -164,14 +210,9 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       };
     case "status":
       if (action.state === "idle") {
-        const captions = state.captions.map((caption) =>
-          caption.translationStatus === "pending"
-            ? { ...caption, translationStatus: null }
-            : caption,
-        );
         return {
           ...state,
-          captions,
+          captions: state.captions.map(atSessionEnd),
           status: "idle",
           meetingId: null,
           startedAtMs: null,
@@ -186,6 +227,8 @@ export function sessionReducer(state: SessionState, action: SessionAction): Sess
       return action.items.reduce((acc, i) => withCaption(acc, i.event, i.nowMs), state);
     case "latency":
       return { ...state, latency: action.event };
+    case "voice":
+      return withVoice(state, action.event);
     case "banner":
       return { ...state, banner: action.event };
     case "dismissBanner":

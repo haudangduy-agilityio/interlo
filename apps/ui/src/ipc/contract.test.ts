@@ -4,7 +4,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { createClient } from "./client";
-import { isCaptionEvent, isLatencyEvent } from "./guards";
+import { isCaptionEvent, isLatencyEvent, isVoiceEvent } from "./guards";
 import { createMockTransport, sampleModels } from "./mockTransport";
 import {
   BANNER_KINDS,
@@ -20,6 +20,7 @@ import {
   SETUP_ITEM_IDS,
   SETUP_ITEM_STATES,
   START_CHECK_IDS,
+  VOICE_STATUSES,
   type AppSettings,
   type BannerEvent,
   type CaptionEvent,
@@ -34,6 +35,7 @@ import {
   type SetupStatus,
   type StartMeetingArgs,
   type StatusEvent,
+  type VoiceEvent,
 } from "./types";
 
 const FIXTURES = fileURLToPath(new URL("../../../../fixtures/ipc/", import.meta.url));
@@ -127,8 +129,12 @@ const CAPTION = {
   targetDelayMs: true,
   delayMs: true,
 } satisfies Record<keyof CaptionEvent, true>;
-const LATENCY = { p50Ms: true, p95Ms: true, target: true } satisfies Record<
+const LATENCY = { p50Ms: true, p95Ms: true, target: true, voice: true } satisfies Record<
   keyof LatencyEvent,
+  true
+>;
+const VOICE = { lineId: true, status: true, delayMs: true } satisfies Record<
+  keyof VoiceEvent,
   true
 >;
 const STATUS = { state: true } satisfies Record<keyof StatusEvent, true>;
@@ -173,6 +179,7 @@ describe("IPC contract fixtures: fields", () => {
   it("event fixtures have the contract fields", () => {
     expect(keysOf(fixture("events/caption.json"))).toEqual(fields(CAPTION));
     expect(keysOf(fixture("events/latency.json"))).toEqual(fields(LATENCY));
+    expect(keysOf(fixture("events/voice.json"))).toEqual(fields(VOICE));
     expect(keysOf(fixture("events/status.json"))).toEqual(fields(STATUS));
     expect(keysOf(fixture("events/banner.json"))).toEqual(fields(BANNER));
     expect(keysOf(fixture("events/models_progress.json"))).toEqual(fields(MODELS_PROGRESS));
@@ -240,6 +247,7 @@ describe("IPC contract fixtures: enum values", () => {
     expectKnown("direction", [asRecord(fixture("events/caption.json")).direction], DIRECTIONS);
     expectKnown("run state", [asRecord(fixture("events/status.json")).state], MEETING_RUN_STATES);
     expectKnown("banner kind", [asRecord(fixture("events/banner.json")).kind], BANNER_KINDS);
+    expectKnown("voice status", [asRecord(fixture("events/voice.json")).status], VOICE_STATUSES);
     const progress = asRecord(fixture("events/models_progress.json"));
     expectKnown("progress state", [progress.state], MODEL_PROGRESS_STATES);
     expectKnown("progress model id", [progress.id], MODEL_IDS);
@@ -361,6 +369,45 @@ describe("IPC contract fixtures: rules", () => {
     const missingTarget = { ...latency };
     delete missingTarget.target;
     expect(isLatencyEvent(missingTarget)).toBe(false);
+  });
+
+  it("the voice fixture is a started line with the same line id as the caption fixture", () => {
+    const voice = asRecord(fixture("events/voice.json"));
+    expect(voice).toEqual({ lineId: "line-7", status: "started", delayMs: 3420 });
+    expect(voice.lineId).toBe(asRecord(fixture("events/caption.json")).lineId);
+    expect(isVoiceEvent(voice)).toBe(true);
+  });
+
+  it("guards the voice status, and gives a delay only to a started line", () => {
+    const voice = asRecord(fixture("events/voice.json"));
+    const ok = (patch: Record<string, unknown>) => isVoiceEvent({ ...voice, ...patch });
+    expect(ok({ delayMs: 0 })).toBe(true);
+    for (const delayMs of [-1, 1.5, "3420", null, undefined])
+      expect({ delayMs, ok: ok({ delayMs }) }).toEqual({ delayMs, ok: false });
+    for (const status of ["pending", "notSpoken"]) {
+      expect({ status, ok: ok({ status, delayMs: null }) }).toEqual({ status, ok: true });
+      for (const delayMs of [0, 3420, undefined])
+        expect({ status, delayMs, ok: ok({ status, delayMs }) }).toEqual({
+          status,
+          delayMs,
+          ok: false,
+        });
+    }
+    expect(ok({ status: "spoken", delayMs: null })).toBe(false);
+    expect(ok({ lineId: 7 })).toBe(false);
+    expect(isVoiceEvent(null)).toBe(false);
+  });
+
+  it("the latency fixture holds the voice percentiles, and the guard takes null or both", () => {
+    const latency = asRecord(fixture("events/latency.json"));
+    expect(latency.voice).toEqual({ p50Ms: 3100, p95Ms: 5200 });
+    expect(isLatencyEvent(latency)).toBe(true);
+    expect(isLatencyEvent({ ...latency, voice: null })).toBe(true);
+    const missingVoice = { ...latency };
+    delete missingVoice.voice;
+    expect(isLatencyEvent(missingVoice)).toBe(false);
+    for (const voice of [{ p50Ms: 1 }, { p95Ms: 1 }, { p50Ms: "1", p95Ms: 2 }, 3100])
+      expect({ voice, ok: isLatencyEvent({ ...latency, voice }) }).toEqual({ voice, ok: false });
   });
 
   it("lists are newest first", () => {
@@ -487,5 +534,23 @@ describe("the mock's progress events follow the fixture", () => {
       expect(keysOf(e)).toEqual(fields(MODELS_PROGRESS));
       expect(MODEL_PROGRESS_STATES).toContain(e.state);
     }
+  });
+});
+
+describe("the mock's meeting events follow the fixtures", () => {
+  it("emits meeting://latency with the fixture's fields and no voice number", async () => {
+    const mock = createClient(
+      createMockTransport({
+        autoEmit: true,
+        models: sampleModels().map((m) => ({ ...m, state: "ok" as const })),
+      }),
+    );
+    const seen: LatencyEvent[] = [];
+    mock.onLatency((e) => seen.push(e));
+    await mock.startMeeting(fixture("args/start_meeting.json") as StartMeetingArgs);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(seen.map(keysOf)).toEqual([fields(LATENCY)]);
+    expect(seen[0].voice).toBeNull();
+    await mock.stopMeeting();
   });
 });

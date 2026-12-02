@@ -33,7 +33,8 @@ describe("SessionProvider caption events", () => {
       renders += 1;
       return (
         <p>
-          lines:{session.captions.length} status:{session.status}
+          lines:{session.captions.length} status:{session.status} voice:
+          {session.captions.map((c) => c.voice?.status ?? "none").join()}
         </p>
       );
     }
@@ -78,6 +79,18 @@ describe("SessionProvider caption events", () => {
     for (let n = 1; n <= 450; n += 1) caption(n);
     // No frame ran, but the buffer was handed to the session before it grew past its limit.
     expect(screen.getByText(/lines:60/)).toBeTruthy();
+  });
+
+  it("applies a voice event to a line that still waits for its frame", () => {
+    const { transport, caption } = setup();
+    caption(1);
+    act(() =>
+      transport.emit("meeting://voice", { lineId: "l1", status: "pending", delayMs: null }),
+    );
+    // The line reaches the session before its voice state does, with no frame in between.
+    expect(screen.getByText(/lines:1 status:idle voice:pending/)).toBeTruthy();
+    runFrame();
+    expect(screen.getByText(/lines:1 status:idle voice:pending/)).toBeTruthy();
   });
 
   it("keeps order with a status event that arrives between captions", () => {

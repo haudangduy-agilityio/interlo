@@ -34,11 +34,14 @@
   `real_chain_translates_the_test_sentence`
   (`crates/engine-host/tests/chain_real_model.rs`): synthetic speech in, captions
   and one completed translation out, with at least 13 of the 15 expected caption
-  words. Run it with the network denied by the operating system, with `MODELS_DIR`
-  set to the folder of the models:
+  words. `real_chain_speaks_the_test_sentence` in the same file adds the real
+  voice engine (voice pack in `SL-03/voice`) and checks that the test sink, with no
+  audio device, receives sound of a plausible length that is not silent for the
+  English line. Run them with the network denied by the operating system, with
+  `MODELS_DIR` set to the folder of the models:
 
   ```bash
-  INTERLO_MODELS_DIR="$MODELS_DIR" scripts/network-off.sh cargo test --offline -p engine-host --test chain_real_model -- --nocapture
+  INTERLO_MODELS_DIR="$MODELS_DIR" scripts/network-off.sh cargo test --release --offline -p engine-host --test chain_real_model -- --nocapture
   ```
 
   Without the variable the test passes with its `SKIP` line and proves nothing.
