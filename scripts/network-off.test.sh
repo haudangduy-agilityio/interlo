@@ -140,6 +140,16 @@ expect_not_run "AC-06 a canary that fails outside is not run" 2 \
 run_script
 expect "AC-07 no command is a usage error" 64 "usage: scripts/network-off.sh"
 
+# AC-08: the quick gate runs this self-test (the step must stay in run_quick).
+CHECK_SH="${NETWORK_OFF_CHECK_SH:-$HERE/check.sh}"
+if awk '/^run_quick\(\) \{/,/^\}/' "$CHECK_SH" |
+  grep -q -E '^[[:space:]]*run_step "network-off self-test" "" bash scripts/network-off\.test\.sh'; then
+  echo "ok: AC-08 the quick gate runs the network-off self-test"
+else
+  echo "FAIL: AC-08 run_quick in $CHECK_SH has no step that runs scripts/network-off.test.sh"
+  FAILURES=$((FAILURES + 1))
+fi
+
 if [ "$FAILURES" -gt 0 ]; then
   echo "network-off self-test: $FAILURES failed"
   exit 1
