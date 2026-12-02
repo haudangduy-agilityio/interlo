@@ -2,14 +2,16 @@
 //! status (M1-41, FR-01).
 //!
 //! The probe opens the microphone, so it runs on a blocking thread. Calls that
-//! overlap share one run. While a meeting runs no microphone is opened. A
-//! permission seen as granted is kept for the app session; any other result is
-//! probed again at the next call. This check counts no model as downloaded: a
+//! overlap share one run. While a session starts or runs no microphone is
+//! opened, except by the check of that start itself. A permission seen as
+//! granted is kept for the app session; any other result is probed again at
+//! the next call. This check counts no model as downloaded: a
 //! `Session` sets the four model rows from its model check
 //! (`session/model_check.rs`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 #[cfg(not(feature = "demo-data"))]
 use tauri::Manager;
@@ -228,6 +230,11 @@ impl SetupCheck {
     pub fn answer_system(&self, meeting_running: &dyn Fn() -> bool) -> SetupAnswer {
         self.answer(&mut SystemEnv::new(self.gate.clone()), meeting_running)
     }
+
+    /// Wait until no probe worker of this check is alive, for at most `limit`.
+    pub fn probe_idle(&self, limit: Duration) -> bool {
+        self.gate.wait_idle(limit)
+    }
 }
 
 /// The answer when the blocking task cannot finish: the four device rows say so.
@@ -396,7 +403,6 @@ mod tests {
 
     use audio_io::{DeviceInfo, DeviceKind, Transport};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     fn dev(
         name: &str,
