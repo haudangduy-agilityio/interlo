@@ -63,8 +63,11 @@ download nor run the file.
 ## Limits of the test
 
 - It knows the listed ways to build the environment: the two builder functions, the
-  builder type, the test helper of the runtime crate, and imports or new names that hide
-  them. A builder that a macro or another crate creates without one of these names is not
+  builder type and the test helper of the runtime crate. In a `use` it also reports an
+  import of one of these names, a new name for the runtime crate or its `environment`
+  module, the crate named by itself (`use ::ort;`), and any `pub` use of the runtime
+  crate. It does not resolve a path: `use crate::ort::init;` is not reported by itself. A
+  builder that a macro or another crate creates without one of these names is not
   caught.
 - The runtime crate also publishes its low-level interface. Code that creates an
   environment through it uses none of the listed names. That interface needs `unsafe`
