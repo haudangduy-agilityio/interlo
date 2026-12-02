@@ -63,7 +63,7 @@ fn correction_update_aborts() {
     s.conn()
         .execute(
             RAW_INSERT,
-            rusqlite_params("m1", "u1", Some("hello world"), 5),
+            raw_insert_args("m1", "u1", Some("hello world"), 5),
         )
         .unwrap();
     let before = correction_rows(&s);
@@ -87,7 +87,7 @@ fn correction_delete_aborts_outside_a_meeting_delete() {
     s.conn()
         .execute(
             RAW_INSERT,
-            rusqlite_params("m1", "u1", Some("hello world"), 5),
+            raw_insert_args("m1", "u1", Some("hello world"), 5),
         )
         .unwrap();
     let before = correction_rows(&s);
@@ -108,7 +108,7 @@ fn correction_replace_aborts() {
     s.conn()
         .execute(
             RAW_INSERT,
-            rusqlite_params("m1", "u1", Some("hello world"), 5),
+            raw_insert_args("m1", "u1", Some("hello world"), 5),
         )
         .unwrap();
     let before = correction_rows(&s);
@@ -140,7 +140,7 @@ fn a_raw_insert_for_a_wrong_target_aborts() {
     for (meeting, target) in [("m1", "nope"), ("m1", "x1"), ("m1", "p1"), ("m1", "t1")] {
         let err = s
             .conn()
-            .execute(RAW_INSERT, rusqlite_params(meeting, target, Some("fix"), 5))
+            .execute(RAW_INSERT, raw_insert_args(meeting, target, Some("fix"), 5))
             .unwrap_err()
             .to_string();
         assert!(err.contains("final"), "{target}: {err}");
@@ -148,7 +148,7 @@ fn a_raw_insert_for_a_wrong_target_aborts() {
     // the revert row has the same guard
     let err = s
         .conn()
-        .execute(RAW_INSERT, rusqlite_params("m1", "p1", None, 5))
+        .execute(RAW_INSERT, raw_insert_args("m1", "p1", None, 5))
         .unwrap_err()
         .to_string();
     assert!(err.contains("final"), "{err}");
@@ -162,7 +162,7 @@ fn final_line_triggers_still_abort() {
     s.conn()
         .execute(
             RAW_INSERT,
-            rusqlite_params("m1", "u1", Some("hello world"), 5),
+            raw_insert_args("m1", "u1", Some("hello world"), 5),
         )
         .unwrap();
     let saved = |s: &Store| -> String {
@@ -192,7 +192,7 @@ fn final_line_triggers_still_abort() {
 }
 
 /// Positional parameters for `RAW_INSERT`.
-fn rusqlite_params(
+fn raw_insert_args(
     meeting: &str,
     line: &str,
     text: Option<&str>,
@@ -206,7 +206,7 @@ fn rusqlite_params(
     )
 }
 
-// ---- slice 2: text rules, add, revert, history ----
+// ---- text rules, add, revert, history ----
 
 fn text(raw: &str) -> CorrectionText {
     CorrectionText::from_user_input(raw).unwrap()
@@ -500,7 +500,7 @@ fn no_text_in_logs() {
     }
 }
 
-// ---- slice 3: effective transcript and stale summary ----
+// ---- effective transcript and stale summary ----
 
 fn seen(s: &Store, meeting: &str) -> Vec<(String, String, Option<String>)> {
     s.effective_transcript(meeting)
@@ -514,12 +514,12 @@ fn add_summary(s: &Store, id: &str, meeting: &str, created_ms: i64) {
     s.conn()
         .execute(
             "INSERT INTO summaries (id, meeting_id, body, created_ms) VALUES (?1, ?2, 'body', ?3)",
-            rusqlite_params3(id, meeting, created_ms),
+            summary_insert_args(id, meeting, created_ms),
         )
         .unwrap();
 }
 
-fn rusqlite_params3(id: &str, meeting: &str, created_ms: i64) -> (String, String, i64) {
+fn summary_insert_args(id: &str, meeting: &str, created_ms: i64) -> (String, String, i64) {
     (id.to_string(), meeting.to_string(), created_ms)
 }
 
@@ -658,7 +658,7 @@ fn not_stale_when_times_are_equal() {
     assert!(!s.summary_is_stale("m1").unwrap());
 }
 
-// ---- slice 4: meeting delete ----
+// ---- meeting delete ----
 
 #[test]
 fn delete_removes_corrections_in_the_same_transaction() {
@@ -754,7 +754,7 @@ fn no_correction_text_stays_in_file_or_log() {
     assert_eq!(count_corrections(&s), 0);
 }
 
-// ---- slice 6: no other table changes ----
+// ---- no other table changes ----
 
 /// Every row of every table except the correction table and the internal
 /// sequence table, as one text per row, keyed by table name.

@@ -494,30 +494,24 @@ fn a_renamed_or_extra_argument_does_not_fit_the_rust_arguments() {
 // ---- caption corrections (TASK-281) ----
 
 #[test]
-fn corrected_line_round_trips() {
-    let wire = serde_json::json!({ "lineId": "u7", "text": "hello world", "createdAtMs": 1_763_000_000_000_u64 });
-    let dto: CorrectedLine = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(dto.line_id, "u7");
-    assert_eq!(serde_json::to_value(&dto).unwrap(), wire);
-    let mut extra = wire;
-    extra["original"] = serde_json::json!("hello wrold");
-    // the result never carries the original text: it has no such field to fill
-    assert_eq!(
-        serde_json::to_value(serde_json::from_value::<CorrectedLine>(extra).unwrap())
-            .unwrap()
-            .get("original"),
-        None
-    );
+fn corrected_line_fixture_fits_the_rust_result() {
+    let dto: CorrectedLine = round_trip("corrected_line.json");
+
+    assert_eq!(dto.line_id, "u-007");
+    assert_eq!(dto.text, "Ann owns the release.");
 }
 
 #[test]
-fn correction_args_use_camel_case_and_reject_unknown_keys() {
-    let wire = serde_json::json!({ "meetingId": "m1", "lineId": "u1", "text": "fixed" });
-    let args: CorrectLineArgs = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&args).unwrap(), wire);
-    let wire = serde_json::json!({ "meetingId": "m1", "lineId": "u1" });
-    let args: RevertLineCorrectionArgs = serde_json::from_value(wire.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&args).unwrap(), wire);
+fn correction_args_fixtures_fit_the_rust_arguments() {
+    let correct: CorrectLineArgs = round_trip("args/correct_line.json");
+    let revert: RevertLineCorrectionArgs = round_trip("args/revert_line_correction.json");
+
+    assert_eq!(correct.meeting_id, revert.meeting_id);
+    assert_eq!(correct.line_id, revert.line_id);
+}
+
+#[test]
+fn correction_args_reject_unknown_and_missing_keys() {
     for bad in [
         serde_json::json!({ "meetingId": "m1", "lineId": "u1" }),
         serde_json::json!({ "meetingId": "m1", "lineId": "u1", "text": "x", "x": 1 }),
@@ -532,6 +526,15 @@ fn correction_args_use_camel_case_and_reject_unknown_keys() {
         serde_json::json!({ "meetingId": "m1", "lineId": "u1", "text": "x" })
     )
     .is_err());
+}
+
+#[test]
+fn a_debug_print_of_a_correction_never_holds_the_text() {
+    let line: CorrectedLine = round_trip("corrected_line.json");
+    let args: CorrectLineArgs = round_trip("args/correct_line.json");
+
+    assert!(!format!("{line:?}").contains(&line.text));
+    assert!(!format!("{args:?}").contains(&args.text));
 }
 
 fn contract_text() -> String {

@@ -170,7 +170,7 @@ mod tests {
     ];
 
     fn assert_new_schema(s: &Store, case: &str) {
-        assert_eq!(s.schema_version().unwrap(), 2, "{case}");
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION, "{case}");
         let found = records(s.conn());
         assert_eq!(found.len(), 2, "{case}: {found:?}");
         for (record, expected) in found.iter().zip([(1, "schema_v1"), (2, "corrections")]) {
@@ -344,7 +344,7 @@ mod tests {
             .unwrap();
         assert_eq!(read_back, ("written".to_string(), "line".to_string()));
         assert_eq!(s.journal().load("m_new").unwrap(), [written]);
-        assert_eq!(s.schema_version().unwrap(), 2);
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(schema_of(s.conn()), before);
     }
 
@@ -597,7 +597,7 @@ mod tests {
         closed_v1(&db);
 
         let first = Store::open_with(&db, &list, NOW_MS, rebuild_all).unwrap();
-        assert_eq!(first.schema_version().unwrap(), 2);
+        assert_eq!(first.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(
             records(first.conn())[1],
             (2, "extra".to_string(), ms_to_sql(NOW_MS).unwrap(), 1)
@@ -862,7 +862,7 @@ mod tests {
 
         let s = Store::open(&db).unwrap();
 
-        assert_eq!(s.schema_version().unwrap(), 2);
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
         let after: Vec<Vec<Vec<Value>>> = V1_TABLES.iter().map(|t| rows_of(s.conn(), t)).collect();
         for ((table, old), new) in V1_TABLES.iter().zip(&before).zip(&after) {
             if *table == "schema_migrations" {

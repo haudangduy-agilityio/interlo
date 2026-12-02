@@ -8,9 +8,7 @@
 //! input (`INVALID_INPUT`), a running meeting (`MEETING_RUNNING`), then
 //! `NOT_IMPLEMENTED`. No message carries the correction text.
 
-use crate::ipc::{
-    CorrectLineArgs, CorrectedLine, ErrorCode, IpcError, IpcResult, RevertLineCorrectionArgs,
-};
+use crate::ipc::{CorrectedLine, ErrorCode, IpcError, IpcResult};
 use serde_json::Value;
 use store::CorrectionText;
 use tauri::AppHandle;
@@ -26,21 +24,12 @@ fn text_arg<'a>(value: &'a Value, name: &str) -> IpcResult<&'a str> {
 
 /// The input of `correct_line`. The rules of the text are the ones of
 /// `store::CorrectionText`, not a copy.
-fn parse_correction(
-    meeting_id: &Value,
-    line_id: &Value,
-    text: &Value,
-) -> IpcResult<CorrectLineArgs> {
-    let meeting_id = text_arg(meeting_id, "Meeting id")?.to_string();
-    let line_id = text_arg(line_id, "Line id")?.to_string();
-    let raw = text_arg(text, "Correction text")?;
-    let checked = CorrectionText::from_user_input(raw)
+fn check_correction(meeting_id: &Value, line_id: &Value, text: &Value) -> IpcResult<()> {
+    text_arg(meeting_id, "Meeting id")?;
+    text_arg(line_id, "Line id")?;
+    CorrectionText::from_user_input(text_arg(text, "Correction text")?)
         .map_err(|err| IpcError::invalid_input(err.to_string()))?;
-    Ok(CorrectLineArgs {
-        meeting_id,
-        line_id,
-        text: checked.as_str().to_string(),
-    })
+    Ok(())
 }
 
 /// `MEETING_RUNNING` while a meeting runs or starts: a saved line is fixed
@@ -62,7 +51,7 @@ pub fn request_correction(
     text: &Value,
     meeting_running: &dyn Fn() -> bool,
 ) -> IpcResult<CorrectedLine> {
-    parse_correction(meeting_id, line_id, text)?;
+    check_correction(meeting_id, line_id, text)?;
     refuse_during_meeting(meeting_running)?;
     Err(IpcError::not_implemented("Correcting a line"))
 }
@@ -73,35 +62,41 @@ pub fn request_revert(
     line_id: &Value,
     meeting_running: &dyn Fn() -> bool,
 ) -> IpcResult<()> {
-    let _args = RevertLineCorrectionArgs {
-        meeting_id: text_arg(meeting_id, "Meeting id")?.to_string(),
-        line_id: text_arg(line_id, "Line id")?.to_string(),
-    };
+    text_arg(meeting_id, "Meeting id")?;
+    text_arg(line_id, "Line id")?;
     refuse_during_meeting(meeting_running)?;
     Err(IpcError::not_implemented("Reverting a correction"))
 }
 
-/// The ids and the text come in as JSON values, so a value that is not text is
-/// `INVALID_INPUT` and not an error of the bridge.
+/// The ids and the text come in as JSON values, and a missing key counts as
+/// null, so a value that is not text is `INVALID_INPUT` and not an error of the
+/// bridge.
 #[tauri::command]
 pub async fn correct_line(
     app: AppHandle,
-    meeting_id: Value,
-    line_id: Value,
-    text: Value,
+    meeting_id: Option<Value>,
+    line_id: Option<Value>,
+    text: Option<Value>,
 ) -> IpcResult<CorrectedLine> {
-    request_correction(&meeting_id, &line_id, &text, &|| {
-        meeting::meeting_running(&app)
-    })
+    request_correction(
+        &meeting_id.unwrap_or(Value::Null),
+        &line_id.unwrap_or(Value::Null),
+        &text.unwrap_or(Value::Null),
+        &|| meeting::meeting_running(&app),
+    )
 }
 
 #[tauri::command]
 pub async fn revert_line_correction(
     app: AppHandle,
-    meeting_id: Value,
-    line_id: Value,
+    meeting_id: Option<Value>,
+    line_id: Option<Value>,
 ) -> IpcResult<()> {
-    request_revert(&meeting_id, &line_id, &|| meeting::meeting_running(&app))
+    request_revert(
+        &meeting_id.unwrap_or(Value::Null),
+        &line_id.unwrap_or(Value::Null),
+        &|| meeting::meeting_running(&app),
+    )
 }
 
 #[cfg(test)]

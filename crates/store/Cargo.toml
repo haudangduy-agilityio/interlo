@@ -15,5 +15,5 @@ meeting-core = { workspace = true }
 workspace = true
 
 [dev-dependencies]
-# `trace` is for the test that counts the statements of one read (AC-27).
+# `trace` is for the test that counts the statements of one read.
 rusqlite = { workspace = true, features = ["functions", "trace"] }

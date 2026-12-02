@@ -22,7 +22,7 @@ pub enum CorrectionTextError {
     Empty,
     #[error("Correction text must not hold a control character.")]
     ControlCharacter,
-    #[error("Correction text must be at most 2000 characters.")]
+    #[error("Correction text must be at most {MAX_CORRECTION_CHARS} characters.")]
     TooLong,
 }
 
@@ -63,11 +63,22 @@ impl CorrectionText {
 }
 
 /// One row of the history of a line. `text` is `None` for a revert.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Correction {
     pub seq: i64,
     pub text: Option<String>,
     pub created_ms: u64,
+}
+
+/// A debug print never holds the text.
+impl std::fmt::Debug for Correction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Correction")
+            .field("seq", &self.seq)
+            .field("has_text", &self.text.is_some())
+            .field("created_ms", &self.created_ms)
+            .finish()
+    }
 }
 
 /// The target must be a final line of the meeting.
@@ -154,9 +165,11 @@ impl Store {
         meeting_id: &str,
         line_id: &str,
     ) -> Result<Vec<Correction>, StoreError> {
+        // The `+` keeps the planner on the (utterance_id, seq) index: that
+        // index returns the rows of one line already in seq order.
         let mut stmt = self.conn.prepare(
             "SELECT seq, text, created_ms FROM utterance_corrections
-             WHERE meeting_id = ?1 AND utterance_id = ?2 ORDER BY seq",
+             WHERE utterance_id = ?2 AND +meeting_id = ?1 ORDER BY seq",
         )?;
         let rows = stmt.query_map(params![meeting_id, line_id], |r| {
             Ok(Correction {
@@ -170,13 +183,23 @@ impl Store {
 }
 
 /// One final line of a meeting with the text that counts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EffectiveLine {
     pub line_id: String,
     /// The saved text. It never changes.
     pub original_text: String,
     /// The active correction, when the newest row of the line holds text.
     pub correction: Option<String>,
+}
+
+/// A debug print never holds the text.
+impl std::fmt::Debug for EffectiveLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectiveLine")
+            .field("line_id", &self.line_id)
+            .field("corrected", &self.correction.is_some())
+            .finish()
+    }
 }
 
 impl EffectiveLine {
@@ -248,7 +271,7 @@ mod tests {
         }
     }
 
-    /// AC-27: the read of a long meeting is one statement against the
+    /// The read of a long meeting is one statement against the
     /// correction table, not one per line. The trace hook needs `&mut` access to
     /// the connection, which only this crate has.
     #[test]
