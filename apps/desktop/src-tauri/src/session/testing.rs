@@ -171,6 +171,8 @@ struct Probe<'a> {
     devices: Vec<DeviceInfo>,
     permission: MicPermission,
     probes: &'a AtomicUsize,
+    /// Held: the microphone probe stays open.
+    open_for: &'a Gate,
 }
 
 impl ProbeEnv for Probe<'_> {
@@ -183,6 +185,7 @@ impl ProbeEnv for Probe<'_> {
 
     fn probe_microphone(&mut self, _config: &MicConfig) -> MicPermission {
         self.probes.fetch_add(1, Ordering::SeqCst);
+        self.open_for.pass();
         self.permission
     }
 
@@ -713,6 +716,14 @@ pub struct Fake {
     pub asked: Mutex<Vec<bool>>,
     /// How often the setup check opened the microphone.
     pub probes: AtomicUsize,
+    /// Held: a microphone probe of the setup check is open and does not end.
+    pub probe_gate: Gate,
+    /// Held: a probe worker that an earlier check abandoned is still alive.
+    pub worker_gate: Gate,
+    /// The worker does not end inside any limit.
+    pub worker_stuck: AtomicBool,
+    /// The limit of each wait for the probe worker.
+    pub idle_limits: Mutex<Vec<Duration>>,
     /// What goes wrong at the next loads, in order.
     pub next_loads: Mutex<VecDeque<Load>>,
     pub load_gate: Gate,
@@ -754,6 +765,10 @@ impl Fake {
             setup_gate: Gate::default(),
             asked: Mutex::default(),
             probes: AtomicUsize::new(0),
+            probe_gate: Gate::default(),
+            worker_gate: Gate::default(),
+            worker_stuck: AtomicBool::new(false),
+            idle_limits: Mutex::default(),
             next_loads: Mutex::default(),
             load_gate: Gate::default(),
             loads: Mutex::default(),
@@ -819,8 +834,16 @@ impl Machine for FakeMac {
             devices: fake.devices.lock().unwrap().clone(),
             permission: *fake.permission.lock().unwrap(),
             probes: &fake.probes,
+            open_for: &fake.probe_gate,
         };
         fake.setup.answer(&mut probe, &|| waits || running)
+    }
+
+    fn probe_idle(&self, limit: Duration) -> bool {
+        let fake = &self.0;
+        fake.idle_limits.lock().unwrap().push(limit);
+        fake.worker_gate.pass();
+        !fake.worker_stuck.load(Ordering::SeqCst)
     }
 
     fn engines(&self, folder: &Path) -> Result<LoadedEngines, EngineError> {

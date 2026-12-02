@@ -9,6 +9,7 @@
 //! gate, so they run without the phase lock.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 use audio_io::{default_headphones, ListeningOutput};
 use engine_host::live_chain::{
@@ -38,6 +39,10 @@ use crate::session::policy::{self, SharedPolicy};
 use crate::session::voice::{self, Lines, PlayerReport, Voice};
 
 const MIC_FAILED: &str = "The microphone could not be opened.";
+/// How long a start waits for a microphone probe worker that an earlier check
+/// abandoned, before it gives up (starting value; the worker drops its stream
+/// at its next 20 ms poll).
+const PROBE_IDLE_LIMIT: Duration = Duration::from_millis(2000);
 const HEADPHONES_FAILED: &str = "The headphone output could not be opened.";
 const HEADPHONES_LOST: &str = "Headphones disconnected. The English voice stopped. \
                                Reconnect them, press Stop, then Start.";
@@ -90,11 +95,16 @@ impl Shared {
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// One setup check with the checked model rows. Only a running session
-    /// keeps the check from opening the microphone.
-    fn setup(&self) -> SetupAnswer {
-        let running = || matches!(*self.phase(), Phase::Running { .. });
-        let mut answer = self.machine.setup(&running);
+    /// One setup check with the checked model rows. A session that is running
+    /// keeps the check from opening the microphone, and so does one that is
+    /// starting, except for the check of that start itself (`own`).
+    fn setup(&self, own: bool) -> SetupAnswer {
+        let busy = || match *self.phase() {
+            Phase::Running { .. } => true,
+            Phase::Starting { .. } => !own,
+            Phase::Idle => false,
+        };
+        let mut answer = self.machine.setup(&busy);
         self.models.apply(&mut answer.status);
         answer
     }
@@ -505,7 +515,7 @@ impl Session {
     /// The setup status of this machine, with the model rows of the model check.
     /// Blocks while the launch check or the device probe runs.
     pub fn check_setup(&self) -> SetupStatus {
-        self.shared.setup().status
+        self.shared.setup(false).status
     }
 
     /// The privacy policy as it is now.
@@ -530,10 +540,10 @@ impl Session {
         }
         let mut start = self.reserve(meeting_id, events)?;
 
-        let mut answer = self.shared.setup();
+        let mut answer = self.shared.setup(true);
         if answer.waited {
             // The answer of a check that skipped the microphone is too old.
-            answer = self.shared.setup();
+            answer = self.shared.setup(true);
         }
         start.check()?;
         if !answer.status.can_start {
@@ -552,6 +562,12 @@ impl Session {
             .engines
             .load(&shared.models, shared.machine.as_ref(), &shared.policy)
             .map_err(|why| start.refuse(start_failed(why.message())))?;
+        start.check()?;
+        // A worker of an abandoned check may still hold the microphone. This
+        // wait holds no lock, so `stop_meeting` is answered while it runs.
+        if !shared.machine.probe_idle(PROBE_IDLE_LIMIT) {
+            return Err(start.refuse(start_failed(MIC_FAILED)));
+        }
         start.check()?;
         let mut microphone = mic_config(&answer.devices)
             .and_then(|config| shared.machine.open_microphone(config).ok())

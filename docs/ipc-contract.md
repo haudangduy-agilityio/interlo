@@ -67,9 +67,11 @@ Behaviour rules:
   next call shows the answer. A permission seen as granted is kept for the app
   session; any other result is probed again at the next call. Calls that overlap share
   one run: the first runs the check and the others get the same answer, which can be
-  older than the moment they called. While a session is `running` the microphone is not opened: the `mic` row is `ok` if this app run already saw
-  the permission granted, else `error` with the detail `Microphone check waits until the
-  meeting ends`; the other rows are read as usual. The capture row is the
+  older than the moment they called. While a session is `starting` or `running` the
+  microphone is not opened: the `mic` row is `ok` if this app run already saw the
+  permission granted, else `error` with the detail `Microphone check waits until the
+  meeting ends`; the other rows are read as usual. The check that a start makes for
+  itself, once its session is `starting`, still opens the microphone once. The capture row is the
   2-channel virtual device until the process tap exists (#73). In a default build
   the four model rows are `missing` until the model manager reports (M1-04), so
   `canStart` is false. The developer build (feature `dev-models`) reads the folder
@@ -115,15 +117,18 @@ Behaviour rules:
   event is sent. `meetingAppId` and both `checks` fields are required; an unknown key
   inside `checks` is rejected.
 - A start that passed every refusal sends `starting`, checks the files of the packs
-  `asr`, `translation` and `voice`, loads the speech engines, opens the microphone,
-  then the headphone output, and sends `running`; the call then returns.
+  `asr`, `translation` and `voice`, loads the speech engines, waits for a microphone
+  probe that an earlier check abandoned and that still runs (at most 2 seconds),
+  opens the microphone, then the headphone output, and sends `running`; the call
+  then returns.
   A failure after `starting` sends `idle` and returns START_FAILED with one of
   `A model file failed its check.`, `The speech models could not be loaded.`,
-  `The microphone could not be opened.`, `The headphone output could not be opened.`
+  `The microphone could not be opened.` (also when the probe is still running after
+  the 2 seconds), `The headphone output could not be opened.`
   or, when the start itself stopped working,
   `Speech processing stopped. Press Start to try again.` A `stop_meeting` while the
-  start is pending answers Ok and sends `idle`; the pending `start_meeting` answers
-  NO_MEETING and sends nothing more.
+  start is pending, also while it waits for that probe, answers Ok at once and sends
+  `idle`; the pending `start_meeting` answers NO_MEETING and sends nothing more.
 - The headphone output is the device that the `headphones` check accepted, opened by
   its name (ADR 0025). It cannot be opened when, up to and including the opening,
   that device is gone, cannot be opened, or two output devices share its name; the
