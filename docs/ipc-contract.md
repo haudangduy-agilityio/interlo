@@ -29,7 +29,7 @@ window permission. If the page does not show the window, the shell does after 3 
 type IpcError = {
   code:
     | "SETUP_INCOMPLETE" | "START_CHECK_FAILED" | "NOT_IMPLEMENTED"
-    | "MEETING_RUNNING" | "NO_MEETING" | "INVALID_INPUT" | "START_FAILED";
+    | "MEETING_RUNNING" | "NO_MEETING" | "INVALID_INPUT" | "MODEL_ERROR" | "START_FAILED";
   message: string;
   details?: string[]; // only for START_CHECK_FAILED; absent from the JSON otherwise
 };
@@ -45,7 +45,7 @@ in the fixed order `"headphones"`, `"meetingMic"`, `"meetingApp"`, `"routing"`
 |---|---|---|---|
 | check_setup | none | `SetupStatus` | none |
 | list_models | none | `ModelInfo[]` | NOT_IMPLEMENTED (default build; the demo-data feature returns sample models). A pack with a running download shows `downloading` |
-| download_model | `{ id, licenceAccepted: boolean }` | nothing | INVALID_INPUT (unknown id; licence not accepted; `Already downloading.`), MEETING_RUNNING (`A meeting is running.`), NOT_IMPLEMENTED (the owner confirmed in the native dialog; the file transfer is not built until M1-04.4) |
+| download_model | `{ id, licenceAccepted: boolean }` | nothing | INVALID_INPUT (unknown id; licence not accepted; `Already downloading.`), MEETING_RUNNING (`A meeting is running.`), MODEL_ERROR (`Download failed: <cause>.` for a D-1 cause); a cancel returns Ok |
 | cancel_model_download | `{ id }` | nothing | INVALID_INPUT (unknown id) |
 | start_meeting | `{ mode: "off" \| "listen" \| "speak" \| "both", meetingAppId: string, checks: { headphonesConfirmed: boolean, meetingMicConfirmed: boolean } }` | `{ meetingId }` | INVALID_INPUT (unknown mode), NOT_IMPLEMENTED (modes `off` and `listen`: `This mode is not available yet.`), MEETING_RUNNING, SETUP_INCOMPLETE, START_CHECK_FAILED (a meeting app id that is empty, longer than 64 characters or holds a control character fails the "meeting app chosen" check), START_FAILED, NO_MEETING (a stop came before the session ran) |
 | stop_meeting | none | `{ meetingId }` | NO_MEETING (no session). Ok also while a start is still pending |
@@ -98,10 +98,11 @@ Behaviour rules:
   size. A declined or closed dialog returns Ok and changes nothing; the webview
   flag alone never starts a download. If a session was accepted while the dialog was
   open, a confirmed download returns MEETING_RUNNING and no transfer starts. A
-  confirmed download otherwise returns
-  NOT_IMPLEMENTED until the file transfer exists (M1-04.4). The call returns when
-  the download has ended or was cancelled, and while it runs `list_models` shows
-  the models of the pack as `downloading`. The shell resolves the id against its
+  confirmed download starts the table-pinned transfer through the policy-owned
+  client. A D-1 failure returns MODEL_ERROR with exactly `Download failed: <cause>.`;
+  a meeting stop returns MEETING_RUNNING with `A meeting is running.`, and a cancel
+  returns Ok. The call returns when the download has ended or was cancelled, and
+  while it runs `list_models` shows the models of the pack as `downloading`. The shell resolves the id against its
   compiled-in model table and never accepts a URL from the webview (D-52). The UI
   sends `licenceAccepted: true` only after the owner ticked the licence box for
   that model. The main window holds no `dialog:` permission: only Rust shows the
@@ -109,7 +110,10 @@ Behaviour rules:
 - `cancel_model_download`: `id` rules as for `download_model`. An unknown id returns
   INVALID_INPUT with `Unknown model: <id>.`. A known id returns Ok: if a download
   of its pack runs, the transfer stops, the partial file is removed and the waiting
-  `download_model` returns Ok; if none runs, nothing changes.
+  `download_model` returns Ok; if none runs, nothing changes. During a request the
+  command returns promptly and discards any later worker result; during a body read
+  the stop is observed before the next block, when the current read returns (a silent
+  server ends it at the 30 s read limit).
 - `start_meeting`: `mode` is sent as a string. The shell parses it, so an
   unknown value (also `"Both"`, `""`) returns INVALID_INPUT with a message, never a
   transport error. Refusals run in this order: INVALID_INPUT (mode),

@@ -9,6 +9,7 @@
 pub mod clock;
 pub mod commands;
 pub mod data_store;
+pub mod egress_log;
 pub mod events;
 pub mod first_paint;
 pub mod ipc;

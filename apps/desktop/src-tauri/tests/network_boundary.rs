@@ -1,7 +1,7 @@
-//! ADR 0007, the part that can be checked today: no workspace crate declares an
-//! HTTP or socket client, and no workspace source opens a socket. Every outbound
-//! call must go through the policy gate (guardrail 1), and a crate that can open
-//! a connection by itself skips that gate.
+//! ADR 0007, the part that can be checked in the sources: only the crate of the
+//! policy gate declares an HTTP client, and no workspace source opens a socket.
+//! Every outbound call must go through the gate (guardrail 1), and a crate that
+//! can open a connection by itself skips it.
 //!
 //! Scope: only workspace member crates. The optional dependencies of Tauri and
 //! other third-party crates are out of scope.
@@ -26,11 +26,16 @@ const BANNED_CRATES: &[&str] = &[
     "surf",
 ];
 
+/// (crate that declares it, banned crate) pairs that are allowed. The one entry
+/// is the policy-owned client of ADR 0007.
+const ALLOWED_CLIENTS: &[(&str, &str)] = &[("meeting-core", "ureq")];
+
 /// Socket types that no workspace source may name.
 const BANNED_SOCKET_TYPES: &[&str] = &["TcpStream", "UdpSocket"];
 
 /// Source files (path relative to the workspace root) that may name a socket
-/// type. Empty on purpose: the policy-owned client of ADR 0007 does not exist yet.
+/// type. Empty on purpose: the policy-owned client opens connections through its
+/// library, so no workspace source needs a socket type.
 const ALLOWED_SOCKET_FILES: &[&str] = &[];
 
 fn workspace_root() -> PathBuf {
@@ -78,7 +83,7 @@ fn forbidden_dependencies(metadata: &Value) -> Vec<String> {
         let owner = package["name"].as_str().unwrap_or("?");
         for dep in package["dependencies"].as_array().into_iter().flatten() {
             let name = dep["name"].as_str().unwrap_or_default();
-            if BANNED_CRATES.contains(&name) {
+            if BANNED_CRATES.contains(&name) && !ALLOWED_CLIENTS.contains(&(owner, name)) {
                 found.push(format!("{owner} depends on {name}"));
             }
             if name == "tokio" {
@@ -149,6 +154,37 @@ fn no_workspace_crate_declares_an_http_or_socket_client() {
         found.is_empty(),
         "network client dependency:\n{}",
         found.join("\n")
+    );
+}
+
+/// A workspace of one member that declares one dependency.
+fn planted(owner: &str, dependency: &str) -> Value {
+    let id = format!("{owner} 0.1.0 (path+file:///{owner})");
+    json!({
+        "workspace_members": [id],
+        "packages": [{
+            "id": id,
+            "name": owner,
+            "dependencies": [{ "name": dependency, "features": [] }],
+        }],
+    })
+}
+
+#[test]
+fn only_meeting_core_may_declare_ureq() {
+    let allowed = forbidden_dependencies(&planted("meeting-core", "ureq"));
+    assert!(allowed.is_empty(), "{allowed:?}");
+    assert_eq!(
+        forbidden_dependencies(&planted("meeting-core", "reqwest")),
+        vec!["meeting-core depends on reqwest"]
+    );
+}
+
+#[test]
+fn a_planted_ureq_in_another_crate_is_found() {
+    assert_eq!(
+        forbidden_dependencies(&planted("model-store", "ureq")),
+        vec!["model-store depends on ureq"]
     );
 }
 

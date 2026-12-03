@@ -36,6 +36,7 @@ rustix = { version = "1.1", features = ["process"] }
 
 [dev-dependencies]
 meeting-core = { path = "../../../crates/meeting-core", features = ["test-support"] }
+tauri = { version = "2", features = ["test"] }
 
 [lints]
 workspace = true
