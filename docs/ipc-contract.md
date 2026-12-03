@@ -264,9 +264,21 @@ Event rules:
   `stopping` is not sent yet. When a session ends by itself, its headphone output is
   closed before `idle` is sent.
 - No caption, voice, latency or banner event of a session follows its stop.
-- `meeting://caption` is not batched now: each event is sent at once (`CaptionCoalescer`
-  has no caller). The UI must still accept several events for one `lineId` and must not
-  rely on their timing. The speech chain sends one caption per recognized piece of
+- `meeting://caption` is batched: the shell sends caption events in one batch per 50 ms
+  window (`CAPTION_WINDOW_MS`, at most 20 batches a second). The window opens at the
+  first caption of a batch and ends 50 ms later; an event 49 ms after the first joins the
+  batch and an event 50 ms after it starts the next one. A batch holds one event per
+  `lineId`, its most advanced state: a final line takes its translation in the same batch
+  and is never rewritten. Queued captions go out before any voice, latency or banner
+  event and before `idle`; no caption follows a stop. Such an event ends the open window
+  early, so the rate limit holds between those events only. The chain sends a latency
+  event right after each line today, so each line leaves at once. Each caption event
+  comes from the caption that the transcript coordinator holds for the line, after the
+  fact is written to the journal, so a replay of the journal gives the same lines. A
+  journal that cannot be written sends one banner, `Transcript is not being saved.` (kind
+  `warning`), once per session, and the captions go on. The UI must still accept several
+  events for one `lineId` and must not rely on their timing. The speech chain sends one
+  caption per recognized piece of
   speech: `isFinal` true, `direction` `out`, the Vietnamese text in `source`, an empty
   `target`, `targetStatus` `pending`, `targetDelayMs` null, a `lineId` not used before
   in this app run and `delayMs`, a whole number, 0 or more: the milliseconds from the

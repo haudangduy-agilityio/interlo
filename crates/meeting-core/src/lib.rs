@@ -11,5 +11,6 @@ pub mod coordinator;
 pub mod egress;
 pub mod policy;
 pub mod protocol;
+pub mod recorder;
 pub mod session;
 pub mod start_checks;

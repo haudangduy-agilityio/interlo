@@ -48,5 +48,10 @@ Every file under `fixtures/` has one row, and `node scripts/fixtures.mjs check` 
 | `ipc/note_list.json` | text | not needed: no recorded voice | none |
 | `ipc/setup_status.json` | text | not needed: no recorded voice | none |
 | `ipc/start_meeting_result.json` | text | not needed: no recorded voice | none |
+| `protocol/recorded/empty_result.json` | text | not needed: no recorded voice | none |
+| `protocol/recorded/late_result.json` | text | not needed: no recorded voice | none |
+| `protocol/recorded/repeated_event_id.json` | text | not needed: no recorded voice | none |
+| `protocol/recorded/replaced_segment.json` | text | not needed: no recorded voice | none |
+| `protocol/recorded/translation_first.json` | text | not needed: no recorded voice | none |
 | `protocol/session_example.jsonl` | text | not needed: no recorded voice | none |
 | `speech/expected.tsv` | text | not needed: no recorded voice | us, in, vn |
