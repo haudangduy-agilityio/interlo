@@ -55,11 +55,12 @@ fn a_start_from_the_new_page_runs() {
 
 #[test]
 fn a_page_load_ends_a_starting_session() {
-    for held_in in ["setup", "load", "open"] {
+    for held_in in ["setup", "load", "probe wait", "open"] {
         let rig = Rig::new();
         let gate = match held_in {
             "setup" => &rig.fake.setup_gate,
             "load" => &rig.fake.load_gate,
+            "probe wait" => &rig.fake.worker_gate,
             _ => &rig.fake.open_gate,
         };
         gate.hold();
@@ -79,6 +80,10 @@ fn a_page_load_ends_a_starting_session() {
         assert!(!statuses.contains(&Running), "{held_in}: {statuses:?}");
         assert_eq!(statuses.last(), Some(&Idle), "{held_in}");
         assert_eq!(rig.fake.open_captures(), 0, "{held_in}");
+        // Held before the open: the microphone is never opened at all.
+        if held_in != "open" {
+            assert!(rig.fake.opened.lock().unwrap().is_empty(), "{held_in}");
+        }
         assert!(rig.events.banners().is_empty(), "{held_in}");
         assert!(!rig.session.is_active(), "{held_in}");
     }

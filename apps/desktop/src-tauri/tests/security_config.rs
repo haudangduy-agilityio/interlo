@@ -19,9 +19,56 @@ fn json(relative: &str) -> Value {
     serde_json::from_str(&read(relative)).unwrap()
 }
 
+/// A source file without its comments, so that a guard cannot be met by code
+/// that is commented out. Line breaks stay.
+fn read_code(relative: &str) -> String {
+    let source = read(relative);
+    let mut rest = source.chars().peekable();
+    let mut code = String::new();
+    let (mut in_string, mut depth) = (false, 0_u32);
+    while let Some(c) = rest.next() {
+        let next = rest.peek().copied();
+        if depth > 0 {
+            if c == '*' && next == Some('/') {
+                rest.next();
+                depth -= 1;
+            } else if c == '/' && next == Some('*') {
+                rest.next();
+                depth += 1;
+            }
+        } else if in_string {
+            code.push(c);
+            if c == '\\' {
+                code.extend(rest.next());
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if c == '/' && next == Some('*') {
+            rest.next();
+            depth = 1;
+        } else if c == '/' && next == Some('/') {
+            while rest.peek().is_some_and(|&c| c != '\n') {
+                rest.next();
+            }
+        } else {
+            in_string = c == '"';
+            code.push(c);
+        }
+    }
+    code
+}
+
+/// The code of a source file on one line.
+fn code_words(relative: &str) -> String {
+    read_code(relative)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Command names listed in `generate_handler!` in `src/lib.rs`.
 fn handler_commands() -> BTreeSet<String> {
-    let lib = read("src/lib.rs");
+    let lib = read_code("src/lib.rs");
     let body = lib
         .split("generate_handler![")
         .nth(1)
@@ -84,12 +131,48 @@ fn the_command_that_marks_a_start_is_the_start_command() {
     assert!(manifest_commands().contains(START_COMMAND));
 }
 
+/// No test sends a request through the framework, so the source is read: the
+/// handler notes the page of a start request before the command gets it. Without
+/// that note every start after the first page load is refused.
+#[test]
+fn the_command_handler_notes_a_start_before_it_runs_the_command() {
+    let lib = code_words("src/lib.rs");
+    let (_, handler) = lib
+        .split_once(".invoke_handler(|invoke| { ")
+        .expect("the command handler in lib.rs");
+    assert!(
+        handler.starts_with(
+            "#[cfg(not(feature = \"demo-data\"))] \
+             commands::meeting::mark_start_request(&invoke); let handler"
+        ),
+        "the handler notes the request first: {handler}"
+    );
+    assert!(handler.contains("]; handler(invoke) })"), "{handler}");
+
+    let meeting = code_words("src/commands/meeting.rs");
+    let (_, note) = meeting
+        .split_once("fn mark_start_request(invoke: &Invoke) {")
+        .expect("the function that notes a request");
+    let (note, _) = note
+        .split_once("pub struct StartPage")
+        .expect("the end of that function");
+    assert!(
+        note.starts_with(" if invoke.message.command() != START_COMMAND { return; }"),
+        "only the start command is noted: {note}"
+    );
+    assert_eq!(
+        note.matches("session.start_requested();").count(),
+        1,
+        "{note}"
+    );
+}
+
 /// The framework reads the arguments in order and stops at the first one it
 /// refuses, so the page must be first: a noted request is then always read.
 /// The reading must give the page that it takes, not a page of its own.
 #[test]
 fn the_start_command_reads_the_page_before_its_other_arguments() {
-    let source = read("src/commands/meeting.rs");
+    let source = read_code("src/commands/meeting.rs");
     let (_, command) = source
         .split_once(
             "#[cfg(not(feature = \"demo-data\"))]\n#[tauri::command]\npub async fn start_meeting(",
@@ -122,15 +205,14 @@ fn the_start_command_reads_the_page_before_its_other_arguments() {
 /// of the old page run.
 #[test]
 fn a_load_of_the_main_page_reaches_the_session_as_a_replaced_page() {
-    let source = read("src/navigation.rs");
-    let words = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = code_words("src/navigation.rs");
     assert!(
         words.contains(
             "on_main_page_load(webview.label(), payload.event(), || { \
              #[cfg(not(feature = \"demo-data\"))] \
              app.state::<Session>().page_replaced(app);"
         ),
-        "the default build reports a replaced page: {source}"
+        "the default build reports a replaced page: {words}"
     );
 }
 
