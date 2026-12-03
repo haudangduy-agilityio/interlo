@@ -10,15 +10,14 @@ import {
   type ReactNode,
 } from "react";
 import { useAppState } from "../../app/AppState";
-import { useSetupStatus } from "../../app/SetupStatusProvider";
-import { useClient } from "../../ipc/ClientProvider";
 import { toUiError } from "../../ipc/errors";
 import { useSession } from "../../ipc/SessionProvider";
-import type { MeetingMode, SetupStatus } from "../../ipc/types";
+import type { MeetingMode } from "../../ipc/types";
 import { useT } from "../../shared/i18n";
 import { Dialog } from "../../shared/ui";
 import { StartPanelBody } from "./StartPanel";
 import { headphonesDetected, toStartArgs, useStartForm } from "./startForm";
+import { useFreshSetupCheck } from "./useFreshSetupCheck";
 
 interface StartApi {
   /**
@@ -34,8 +33,7 @@ const StartContext = createContext<StartApi | null>(null);
 /** Owns the "Before you start" dialog, so the top bar and Home start a meeting the same way. */
 export function StartProvider({ children }: { children: ReactNode }) {
   const { dispatch } = useAppState();
-  const client = useClient();
-  const { publish } = useSetupStatus();
+  const freshCheck = useFreshSetupCheck();
   const { session, start, stop, showError, clearStartFailure } = useSession();
   const t = useT();
   const startForm = useStartForm();
@@ -64,20 +62,16 @@ export function StartProvider({ children }: { children: ReactNode }) {
       if (showSession()) return;
       // A fresh check at every Start: the cached one can be old, and the headphones answer is
       // pre-filled from it (D-198), so a pair unplugged since then must not stay ticked.
-      let status: SetupStatus;
-      try {
-        // Not `refresh()`: a failed check there replaces the last good result that the sidebar
-        // shows. Here only a result that arrived is published.
-        status = await client.checkSetup();
-        publish(status);
-      } catch (e) {
-        // A session may have begun even when the setup check cannot run.
-        if (showSession()) return;
-        toast(t("start.checkFailed", { message: toUiError(e).message }), "error");
+      const check = await freshCheck();
+      // A newer press owns the outcome.
+      if (check.kind === "stale") return;
+      // A session may have begun during the check, even one that could not run.
+      if (showSession()) return;
+      if (check.kind === "failed") {
+        toast(t("start.checkFailed", { message: toUiError(check.error).message }), "error");
         return;
       }
-      // A session may have begun during the check.
-      if (showSession()) return;
+      const { status } = check;
       if (!status.canStart) {
         dispatch({ type: "navigate", screen: "setup" });
         toast(t("start.finishSetup", { groups: status.missingGroups.join(", ") }));
@@ -87,7 +81,7 @@ export function StartProvider({ children }: { children: ReactNode }) {
       setMode(chosen);
       begin(headphonesDetected(status));
     },
-    [client, publish, toast, t, dispatch, clearStartFailure, begin],
+    [freshCheck, toast, t, dispatch, clearStartFailure, begin],
   );
 
   // A failed start belongs to the dialog that showed it. Closing it forgets the failure, and

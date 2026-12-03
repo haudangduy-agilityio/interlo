@@ -9,3 +9,4 @@ export {
   type StartForm,
   type StartFormApi,
 } from "./startForm";
+export { useFreshSetupCheck, type StartCheck } from "./useFreshSetupCheck";

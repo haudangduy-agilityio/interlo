@@ -450,3 +450,236 @@ describe("A failed Start-time setup check keeps the last good result", () => {
     expect(screen.getByText("Everything is ready on this Mac.")).toBeTruthy();
   });
 });
+
+describe("Start-time setup checks: one per press, the newest wins, and the shell sees it", () => {
+  type Phones = "ok" | "missing" | Error;
+  const isTicked = (root: HTMLElement) =>
+    (within(root).getByRole("checkbox", { name: HEADPHONES }) as HTMLInputElement).checked;
+  /** The Setup entry's badge: how many setup items the shell's copy of the check finds not ready. */
+  const setupBadge = () =>
+    within(screen.getByRole("navigation", { name: "Main" }))
+      .getByRole("button", { name: "Setup" })
+      .querySelector(".chip")?.textContent ?? null;
+  const flush = () => act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+
+  function checkSetupCalls(invoke: { mock: { calls: unknown[][] } }) {
+    return invoke.mock.calls.filter(([cmd]) => cmd === "check_setup").length;
+  }
+
+  /**
+   * Hold every `check_setup` until the test releases it with the headphones state that call
+   * reports, so two checks can answer in either order.
+   */
+  function holdSetupChecks(transport: MockTransport) {
+    const real = transport.invoke.bind(transport) as (c: string, a?: unknown) => Promise<unknown>;
+    const held: ((phones: Phones) => void)[] = [];
+    const invoke = vi.spyOn(transport, "invoke").mockImplementation((async (
+      cmd: string,
+      args?: unknown,
+    ) => {
+      if (cmd !== "check_setup") return real(cmd, args);
+      const phones = await new Promise<Phones>((resolve) => held.push(resolve));
+      if (phones instanceof Error) throw phones;
+      const status = (await real(cmd, args)) as SetupStatus;
+      return {
+        ...status,
+        items: status.items.map((i) => (i.id === "phones" ? { ...i, state: phones } : i)),
+      };
+    }) as never);
+    return { held, invoke };
+  }
+
+  it("keeps the newer check's answer in the dialog when an older check returns after it", async () => {
+    const { user, transport } = renderApp({
+      screen: "home",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    await screen.findByText("Everything is ready on this Mac.");
+    const start = await topBarStart();
+    const { held } = holdSetupChecks(transport);
+    await user.click(start);
+    await user.click(start);
+    await vi.waitFor(() => expect(held).toHaveLength(2));
+
+    held[1]("missing");
+    const dialog = await screen.findByRole("dialog", { name: PANEL });
+    expect(isTicked(dialog)).toBe(false);
+    held[0]("ok");
+    await flush();
+
+    expect(isTicked(screen.getByRole("dialog", { name: PANEL }))).toBe(false);
+    expect(setupBadge()).toBe("1");
+  });
+
+  it("keeps the newer check's answer on the Live panel when an older check returns after it", async () => {
+    const { user, transport } = renderApp({
+      screen: "live",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    await screen.findByText("Everything is ready on this Mac.");
+    const start = await liveStart();
+    const { held } = holdSetupChecks(transport);
+    await user.click(start);
+    await user.click(start);
+    await vi.waitFor(() => expect(held).toHaveLength(2));
+
+    held[1]("missing");
+    const panel = await screen.findByRole("region", { name: PANEL });
+    expect(isTicked(panel)).toBe(false);
+    held[0]("ok");
+    await flush();
+
+    expect(isTicked(screen.getByRole("region", { name: PANEL }))).toBe(false);
+    expect(setupBadge()).toBe("1");
+  });
+
+  it("lets the top bar press win over an older Live press on the Live screen", async () => {
+    const { user, transport } = renderApp({
+      screen: "live",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    await screen.findByText("Everything is ready on this Mac.");
+    const live = await liveStart();
+    const topBar = await topBarStart();
+    const { held } = holdSetupChecks(transport);
+    await user.click(live);
+    await user.click(topBar);
+    await vi.waitFor(() => expect(held).toHaveLength(2));
+
+    held[1]("missing");
+    const dialog = await screen.findByRole("dialog", { name: PANEL });
+    expect(isTicked(dialog)).toBe(false);
+    held[0]("ok");
+    await flush();
+
+    expect(screen.queryByRole("region", { name: PANEL })).toBeNull();
+    expect(setupBadge()).toBe("1");
+  });
+
+  it("shows nothing from a Live check that returns after the owner left Live", async () => {
+    const { user, transport } = renderApp({
+      screen: "live",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    await screen.findByText("Everything is ready on this Mac.");
+    const start = await liveStart();
+    const { held } = holdSetupChecks(transport);
+    await user.click(start);
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    await user.click(
+      within(screen.getByRole("navigation", { name: "Main" })).getByRole("button", {
+        name: "Home",
+      }),
+    );
+    held[0](new Error("probe failed"));
+    await flush();
+
+    expect(screen.queryByText(/probe failed/)).toBeNull();
+  });
+
+  it("keeps a top bar Start check in the shell when an older Setup screen check returns after it", async () => {
+    const { user, transport } = renderApp({
+      screen: "setup",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    await screen.findByText("Everything is ready on this Mac.");
+    const recheck = await screen.findByRole("button", { name: "Re-check" });
+    const start = await topBarStart();
+    const { held } = holdSetupChecks(transport);
+    await user.click(recheck);
+    await user.click(start);
+    await vi.waitFor(() => expect(held).toHaveLength(2));
+
+    held[1]("missing");
+    await screen.findByRole("dialog", { name: PANEL });
+    await vi.waitFor(() => expect(setupBadge()).toBe("1"));
+    held[0]("ok");
+    await flush();
+
+    expect(setupBadge()).toBe("1");
+  });
+
+  it("keeps a Start check in the shell when an older Setup result lands with a finished download", async () => {
+    const { user, transport } = renderApp({
+      screen: "setup",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    await screen.findByText("Everything is ready on this Mac.");
+    const recheck = await screen.findByRole("button", { name: "Re-check" });
+    const start = await topBarStart();
+    const { held } = holdSetupChecks(transport);
+    await user.click(recheck);
+    await user.click(start);
+    await vi.waitFor(() => expect(held).toHaveLength(2));
+    held[1]("missing");
+    await screen.findByRole("dialog", { name: PANEL });
+    await vi.waitFor(() => expect(setupBadge()).toBe("1"));
+
+    // The older Setup check's result and a finished download (which starts the next Setup
+    // check) commit in one render.
+    await act(async () => {
+      held[0]("ok");
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      transport.emit("models://progress", {
+        id: "enV",
+        receivedBytes: 1,
+        totalBytes: 1,
+        state: "ok",
+      });
+    });
+    await flush();
+
+    expect(setupBadge()).toBe("1");
+  });
+
+  it("shows the Live panel's fresh check in the shell, as the dialog's does", async () => {
+    const { user, transport } = renderApp({
+      screen: "live",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    await screen.findByText("Everything is ready on this Mac.");
+    expect(setupBadge()).toBeNull();
+    const start = await liveStart();
+    const { held } = holdSetupChecks(transport);
+    await user.click(start);
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    held[0]("missing");
+
+    await screen.findByRole("region", { name: PANEL });
+    await vi.waitFor(() => expect(setupBadge()).toBe("1"));
+  });
+
+  it("runs exactly one setup check per press of the top bar Start", async () => {
+    const { user, transport } = renderApp({
+      screen: "home",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    await screen.findByText("Everything is ready on this Mac.");
+    const start = await topBarStart();
+    const { held, invoke } = holdSetupChecks(transport);
+    await user.click(start);
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    held[0]("ok");
+    await screen.findByRole("dialog", { name: PANEL });
+    await flush();
+
+    expect(checkSetupCalls(invoke)).toBe(1);
+  });
+
+  it("runs exactly one setup check per press of the Live Start", async () => {
+    const { user, transport } = renderApp({
+      screen: "live",
+      ...ready({ devices: { phones: "ok" } }),
+    });
+    await screen.findByText("Everything is ready on this Mac.");
+    const start = await liveStart();
+    const { held, invoke } = holdSetupChecks(transport);
+    await user.click(start);
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    held[0]("ok");
+    await screen.findByRole("region", { name: PANEL });
+    await flush();
+
+    expect(checkSetupCalls(invoke)).toBe(1);
+  });
+});

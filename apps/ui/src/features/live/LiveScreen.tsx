@@ -7,7 +7,13 @@ import { useSession } from "../../ipc/SessionProvider";
 import type { Direction, MeetingMode } from "../../ipc/types";
 import { useT } from "../../shared/i18n";
 import { useActionFailure } from "../../shared/useActionFailure";
-import { StartPanel, headphonesDetected, toStartArgs, useStartForm } from "../start";
+import {
+  StartPanel,
+  headphonesDetected,
+  toStartArgs,
+  useFreshSetupCheck,
+  useStartForm,
+} from "../start";
 import { LiveView } from "./LiveView";
 
 export function LiveScreen() {
@@ -20,6 +26,7 @@ export function LiveScreen() {
   const [mode, setMode] = useState<MeetingMode>("both");
   const { banner, fail, clear } = useActionFailure();
   const startForm = useStartForm();
+  const freshCheck = useFreshSetupCheck();
   const sessionStatus = useRef(session.status);
   useLayoutEffect(() => {
     sessionStatus.current = session.status;
@@ -52,12 +59,13 @@ export function LiveScreen() {
   // The headphones answer is pre-filled from a fresh setup check (D-198). When the check cannot
   // run, the box stays empty: the owner confirms it by hand, which is the safe side.
   const openStartPanel = async () => {
-    let detected = false;
-    try {
-      detected = headphonesDetected(await client.checkSetup());
-    } catch (e) {
+    const check = await freshCheck();
+    // A newer press owns the outcome.
+    if (check.kind === "stale") return;
+    const detected = check.kind === "ok" && headphonesDetected(check.status);
+    if (check.kind === "failed") {
       // The box stays empty and the owner confirms it by hand, but the failure is shown.
-      toast(t("start.checkFailed", { message: toUiError(e).message }), "error");
+      toast(t("start.checkFailed", { message: toUiError(check.error).message }), "error");
     }
     // A meeting may have begun during the check. Its panel would reappear when it stops.
     if (sessionStatus.current !== "idle") return;

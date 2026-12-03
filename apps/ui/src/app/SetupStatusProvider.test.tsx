@@ -90,3 +90,68 @@ describe("SetupStatusProvider (AC-13, AC-35)", () => {
     expect(screen.getByText("canStart:false")).toBeTruthy();
   });
 });
+
+describe("Setup checks that return out of order", () => {
+  const BLOCKED: SetupStatus = { items: [], canStart: false, missingGroups: ["models"] };
+
+  /** Every `check_setup` waits until the test answers it, so the order of answers is the test's. */
+  function heldClient() {
+    const base = createClient(createMockTransport({ autoEmit: false }), "mock");
+    const answers: ((result: SetupStatus | Error) => void)[] = [];
+    const client: Client = {
+      ...base,
+      checkSetup: () =>
+        new Promise<SetupStatus>((resolve, reject) =>
+          answers.push((r) => (r instanceof Error ? reject(r) : resolve(r))),
+        ),
+    };
+    return { client, answers };
+  }
+  const answer = (fn: (r: SetupStatus | Error) => void, r: SetupStatus | Error) =>
+    act(async () => fn(r));
+
+  it("keeps a Start check's result when the older first check returns after it", async () => {
+    const { client, answers } = heldClient();
+    mount(client);
+    let start: Promise<unknown> = Promise.resolve();
+    act(() => {
+      start = held.api?.checkForStart() ?? start;
+    });
+    expect(answers).toHaveLength(2);
+    await answer(answers[1], READY);
+    await start;
+    expect(screen.getByText("canStart:true")).toBeTruthy();
+    await answer(answers[0], BLOCKED);
+    expect(screen.getByText("canStart:true")).toBeTruthy();
+  });
+
+  it("still shows the first check when a Start check made after it fails", async () => {
+    const { client, answers } = heldClient();
+    mount(client);
+    let start: Promise<unknown> = Promise.resolve();
+    act(() => {
+      start = held.api?.checkForStart() ?? start;
+    });
+    await answer(answers[1], new Error("probe failed"));
+    await expect(start).resolves.toMatchObject({ kind: "failed" });
+    await answer(answers[0], READY);
+    expect(screen.getByText("canStart:true")).toBeTruthy();
+  });
+
+  it("answers only the newest Start press; an older one is stale", async () => {
+    const { client, answers } = heldClient();
+    mount(client);
+    await answer(answers[0], READY);
+    let older: Promise<unknown> = Promise.resolve();
+    let newer: Promise<unknown> = Promise.resolve();
+    act(() => {
+      older = held.api?.checkForStart() ?? older;
+      newer = held.api?.checkForStart() ?? newer;
+    });
+    await answer(answers[2], READY);
+    await answer(answers[1], BLOCKED);
+    await expect(newer).resolves.toEqual({ kind: "ok", status: READY });
+    await expect(older).resolves.toEqual({ kind: "stale" });
+    expect(screen.getByText("canStart:true")).toBeTruthy();
+  });
+});
