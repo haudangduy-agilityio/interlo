@@ -47,7 +47,22 @@
   Without the variable the test passes with its `SKIP` line and proves nothing.
   A `SKIP` line is not evidence that the real-model test ran.
 - Journal replay: a recorded event file gives the same captions every time
-  (`fixtures/protocol/`).
+  (`fixtures/protocol/`). Recorded sequences of the caption recorder (a late result, a
+  translation before its source, an empty result, a replaced segment, a repeated event
+  id) are in `fixtures/protocol/recorded/`, one JSON file each, with the expected captions.
+- Ten minutes of speech through the whole chain, the journal and the screen events, with
+  the real models and synthetic speech, no microphone and no network (it skips without
+  `INTERLO_MODELS_DIR`; a `SKIP` line is not evidence):
+
+  ```bash
+  cargo test --release --offline -p interlo-desktop --test ten_minutes_real_model --no-run
+  INTERLO_MODELS_DIR="$MODELS_DIR" scripts/network-off.sh cargo test --release --offline -p interlo-desktop --test ten_minutes_real_model -- --nocapture
+  ```
+
+  Build first, outside the sandbox: a cold release build inside it is killed (rustc dies
+  with SIGKILL). The second command then only runs the finished test. It must exit 0 with no `SKIP` line. Each line is on the screen once and in the journal
+  once, and a replay of the journal equals the screen lines. The same check runs at gate
+  speed with a fake chain (`ten_minutes_of_lines_give_each_line_once`).
 - Tauri commands call plain functions; test those functions, not the command
   wrapper.
 - The UI runs against `src/ipc/mockTransport.ts` in unit, interaction and e2e tests.

@@ -186,7 +186,8 @@ fn emit<R: tauri::Runtime>(
 
 /// Batches caption events: within one window it keeps one event per `lineId`,
 /// the latest, in the order the lines first appeared. A final line is never
-/// replaced, so a late draft or a second final cannot rewrite it.
+/// rewritten: a late draft or a second final does not replace it. Only the
+/// translation of a final line can still advance it, from pending to its end.
 ///
 /// Pure: the caller passes the time of each call. The first event of a batch
 /// opens the window; the batch is due `window_ms` later.
@@ -224,7 +225,12 @@ impl CaptionCoalescer {
             self.opened_at_ms = Some(now_ms);
         }
         match self.pending.iter_mut().find(|e| e.line_id == event.line_id) {
-            Some(slot) if slot.is_final => {}
+            // A final line still takes its translation, and nothing else.
+            Some(slot) if slot.is_final => {
+                if event.is_final && translation_rank(&event) > translation_rank(slot) {
+                    *slot = event;
+                }
+            }
             Some(slot) => *slot = event,
             None => self.pending.push(event),
         }
@@ -246,6 +252,11 @@ impl CaptionCoalescer {
         self.opened_at_ms = None;
         std::mem::take(&mut self.pending)
     }
+}
+
+/// How far the translation of a line is: pending, or ended (done, failed or none).
+fn translation_rank(event: &CaptionEvent) -> u8 {
+    u8::from(event.target_status != TargetStatus::Pending)
 }
 
 #[cfg(test)]

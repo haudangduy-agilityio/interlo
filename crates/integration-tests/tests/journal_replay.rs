@@ -7,7 +7,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use meeting_core::coordinator::{Applied, Caption, SessionView};
-use meeting_core::protocol::{Envelope, SegmentStatus, SessionStatus, TranslationStatus};
+use meeting_core::protocol::{Envelope, Language, SegmentStatus, SessionStatus, TranslationStatus};
+use meeting_core::recorder::{CaptionRecorder, EventLog, LineFact, LogFailure, TranslationOutcome};
 use store::{AppendOutcome, Store};
 
 const SESSION_ID: &str = "session_01";
@@ -122,4 +123,101 @@ fn feeding_the_same_events_again_is_a_no_op() {
         assert_eq!(view.apply(env), Applied::Duplicate);
     }
     assert_eq!(view.captions(), once);
+}
+
+/// The journal writer of this test: a store file behind the trait.
+struct FileLog(Store);
+
+impl EventLog for FileLog {
+    fn append(&mut self, env: &Envelope) -> Result<(), LogFailure> {
+        match self.0.journal().append(env) {
+            Ok(AppendOutcome::Inserted) => Ok(()),
+            _ => Err(LogFailure { code: "append" }),
+        }
+    }
+}
+
+/// The folder of a test's journal. The journal holds line text, so the folder
+/// goes on every way out of a test, also when an assert fails.
+struct RunFolder(PathBuf);
+
+impl RunFolder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("interlo-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for RunFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_journal_folder_goes_when_an_assert_fails() {
+    let mut left = None;
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let folder = RunFolder::new("failed-replay");
+        fs::write(folder.0.join("journal.db"), "text").unwrap();
+        left = Some(folder.0.clone());
+        panic!("a failed assert");
+    }));
+    assert!(failed.is_err());
+    assert!(!left.unwrap().exists());
+}
+
+#[test]
+fn live_view_equals_replay_of_a_stored_journal() {
+    // Declared first, so it is removed after the store is closed.
+    let folder = RunFolder::new("live-replay");
+    let file = folder.0.join("journal.db");
+
+    let mut recorder =
+        CaptionRecorder::new("meeting-1", Box::new(FileLog(Store::open(&file).unwrap())));
+    let at = "2026-12-02T00:00:00.000Z";
+    for n in 1..=4_u32 {
+        let fact = LineFact {
+            line_id: format!("line-{n}"),
+            source_id: "outgoing".into(),
+            language: Language::Vi,
+            start_ms: u64::from(n) * 1_000,
+            end_ms: u64::from(n) * 1_000,
+            revision: 1,
+            status: SegmentStatus::Final,
+            // Lines 2 and 3 are the same sentence.
+            text: if n == 3 {
+                "câu hai".into()
+            } else {
+                format!("câu {n}")
+            },
+        };
+        assert_eq!(recorder.record_line(at, fact).refusal, None);
+        let outcome = match n {
+            2 | 3 => TranslationOutcome::Done,
+            4 => TranslationOutcome::Failed,
+            _ => TranslationOutcome::Empty,
+        };
+        assert_eq!(
+            recorder
+                .record_translation(at, &format!("line-{n}"), 1, outcome, "sentence two")
+                .refusal,
+            None
+        );
+    }
+    let live = recorder.captions();
+    assert_eq!(live.len(), 4);
+    drop(recorder);
+
+    // Reopen the file: nothing of the live view is used.
+    let reopened = Store::open(&file).unwrap();
+    let rows = reopened.journal().load("meeting-1").unwrap();
+    assert_eq!(rows.len(), 8);
+    let mut view = SessionView::replay("meeting-1");
+    for env in &rows {
+        assert_eq!(view.apply(env), Applied::Applied, "event {}", env.event_id);
+    }
+    assert_eq!(view.captions(), live);
 }

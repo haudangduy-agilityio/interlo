@@ -30,6 +30,7 @@ use crate::ipc::{
 };
 use crate::models_dir::ModelFolder;
 use crate::session::capture::{Capture, Microphone, OpenFailed};
+use crate::session::feed::SharedStore;
 use crate::session::machine::{LoadedEngines, Machine};
 use crate::session::model_check::ModelCheck;
 use crate::session::policy::shared_policy;
@@ -1121,7 +1122,20 @@ impl Clock for PlayerClock {
 pub fn session_with(models: ModelCheck) -> Session {
     let machine = FakeMac(Fake::new(Journal::default()));
     let clock = Arc::new(MonotonicClock::default());
-    Session::new(Box::new(machine), models, shared_policy(), clock)
+    Session::new(
+        Box::new(machine),
+        models,
+        shared_policy(),
+        clock,
+        Some(memory_store()),
+    )
+}
+
+/// A database in memory, as the journal of a test meeting.
+pub fn memory_store() -> Arc<Mutex<store::Store>> {
+    Arc::new(Mutex::new(
+        store::Store::open_in_memory().expect("in-memory store"),
+    ))
 }
 
 /// A session with its model folder, its fake computer and its events.
@@ -1131,6 +1145,8 @@ pub struct Rig {
     pub fake: Arc<Fake>,
     pub session: Session,
     pub events: Events,
+    /// The database of the session; none for a rig without one.
+    pub store: SharedStore,
     next_id: AtomicUsize,
 }
 
@@ -1141,6 +1157,15 @@ impl Rig {
 
     /// A rig whose session reads the time from `clock`.
     pub fn timed(clock: Arc<dyn Clock>) -> Self {
+        Self::build(clock, Some(memory_store()))
+    }
+
+    /// A rig whose session writes its journal into `store` (none: no database).
+    pub fn with_store(store: SharedStore) -> Self {
+        Self::build(Arc::new(MonotonicClock::default()), store)
+    }
+
+    fn build(clock: Arc<dyn Clock>, store: SharedStore) -> Self {
         let folder = Folder::new();
         let hashes = Recording::default();
         let models = ModelCheck::launch(
@@ -1155,7 +1180,14 @@ impl Rig {
         Self {
             folder,
             hashes,
-            session: Session::new(Box::new(machine), models, shared_policy(), clock),
+            session: Session::new(
+                Box::new(machine),
+                models,
+                shared_policy(),
+                clock,
+                store.clone(),
+            ),
+            store,
             events: Events::new(journal),
             fake,
             next_id: AtomicUsize::new(1),

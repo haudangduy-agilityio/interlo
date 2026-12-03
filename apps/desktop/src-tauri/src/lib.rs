@@ -42,10 +42,11 @@ pub fn run() {
             first_paint::show_after_delay(app.handle());
             // The database opens here, before the first command. A failure is
             // logged by code and the app starts without it.
-            app.manage(data_store::start(
-                std::env::var_os("HOME"),
-                &mut std::io::stderr(),
-            ));
+            let data = data_store::start(std::env::var_os("HOME"), &mut std::io::stderr());
+            // The session writes its journal into the same store.
+            #[cfg(not(feature = "demo-data"))]
+            let journal_store = data.store.clone();
+            app.manage(data);
             // The sample flow of a `demo-data` build.
             #[cfg(feature = "demo-data")]
             app.manage(MeetingState::default());
@@ -61,6 +62,7 @@ pub fn run() {
                 ),
                 session::policy::shared_policy(),
                 Arc::new(MonotonicClock::default()),
+                journal_store,
             ));
             Ok(())
         })
