@@ -110,7 +110,10 @@ Behaviour rules:
 - `cancel_model_download`: `id` rules as for `download_model`. An unknown id returns
   INVALID_INPUT with `Unknown model: <id>.`. A known id returns Ok: if a download
   of its pack runs, the transfer stops, the partial file is removed and the waiting
-  `download_model` returns Ok; if none runs, nothing changes.
+  `download_model` returns Ok; if none runs, nothing changes. During a request the
+  command returns promptly and discards any later worker result; during a body read
+  the stop is observed before the next block, when the current read returns (a silent
+  server ends it at the 30 s read limit).
 - `start_meeting`: `mode` is sent as a string. The shell parses it, so an
   unknown value (also `"Both"`, `""`) returns INVALID_INPUT with a message, never a
   transport error. Refusals run in this order: INVALID_INPUT (mode),

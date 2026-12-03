@@ -40,6 +40,7 @@ impl From<GuardFetchError> for DownloadFailure {
             GuardFetchError::HostNotAllowed => Self::HostNotAllowed,
             GuardFetchError::NotHttps => Self::NotHttps,
             GuardFetchError::MeetingRunning => Self::MeetingRunning,
+            GuardFetchError::Cancelled => Self::Cancelled,
             GuardFetchError::Transport(_) => Self::Connection,
         }
     }
@@ -80,13 +81,20 @@ where
         let cause = DownloadFailure::MeetingRunning;
         return Err(stopped_or(cancel, &policy_source, cause));
     }
-
     ensure_safe_tree(dest, pack)?;
     crate::remove_partial_files(dest).map_err(|_| DownloadFailure::DiskWrite)?;
     remove_receipt(dest)?;
 
     let result =
         download_files(entry, pack, &policy_source, client, dest, cancel).and_then(|receipt| {
+            // The last file check can take long, so both stops are read again.
+            if cancel.is_cancelled() || policy_source().is_session_active() {
+                return Err(stopped_or(
+                    cancel,
+                    &policy_source,
+                    DownloadFailure::MeetingRunning,
+                ));
+            }
             ensure_safe_tree(dest, pack)?;
             crate::receipt::write_receipt(pack, dest, &receipt)
                 .map_err(|_| DownloadFailure::DiskWrite.into())
@@ -319,7 +327,7 @@ fn remove_receipt(dest: &Path) -> Result<(), ModelError> {
 
 fn stopped_or<F>(cancel: &crate::CancelToken, policy: &F, cause: DownloadFailure) -> ModelError
 where
-    F: Fn() -> PrivacyPolicy,
+    F: Fn() -> PrivacyPolicy + ?Sized,
 {
     if cancel.is_cancelled() {
         DownloadFailure::Cancelled.into()
@@ -344,10 +352,7 @@ where
     let mut url = start_url.to_string();
     let mut redirects = 0;
     loop {
-        if cancel.is_cancelled() {
-            return Err(DownloadFailure::Cancelled.into());
-        }
-        let mut response = match client.fetch(policy_source, &url) {
+        let mut response = match client.fetch(policy_source, &|| cancel.is_cancelled(), &url) {
             Ok(response) => response,
             Err(error) => {
                 let cause = DownloadFailure::from(error);
@@ -397,9 +402,22 @@ mod tests {
     use crate::manifest::{ModelEntry, ModelFile, Pack};
     use diagnostics::LogEvent;
     use meeting_core::egress::{EgressLog, GuardedClient};
-    use meeting_core::egress::{FetchError, FetchRequest, FetchResponse, Permit};
+    use meeting_core::egress::{FetchError, FetchRequest, FetchedResponse, Permit};
     use meeting_core::policy::PrivacyPolicy;
-    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
+
+    struct SharedCell<T>(Mutex<T>);
+    impl<T: Copy> SharedCell<T> {
+        fn new(value: T) -> Self {
+            Self(Mutex::new(value))
+        }
+        fn get(&self) -> T {
+            *self.0.lock().unwrap()
+        }
+        fn set(&self, value: T) {
+            *self.0.lock().unwrap() = value;
+        }
+    }
     use std::collections::VecDeque;
     use std::io::{self, Read};
     use std::path::{Path, PathBuf};
@@ -491,15 +509,17 @@ mod tests {
     }
 
     struct FakeFetch {
-        replies: std::rc::Rc<RefCell<VecDeque<Reply>>>,
-        calls: std::rc::Rc<RefCell<Vec<String>>>,
-        requests: std::rc::Rc<RefCell<Vec<FetchRequest>>>,
-        on_call: Option<std::rc::Rc<dyn Fn(usize)>>,
-        on_read: Option<std::rc::Rc<dyn Fn()>>,
+        replies: Arc<Mutex<VecDeque<Reply>>>,
+        calls: Arc<Mutex<Vec<String>>>,
+        requests: Arc<Mutex<Vec<FetchRequest>>>,
+        on_call: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+        on_read: Option<Arc<dyn Fn() + Send + Sync>>,
         read_error: Option<io::ErrorKind>,
         transport_error: Option<FetchError>,
-        max_read_buffer: std::rc::Rc<std::cell::Cell<usize>>,
-        bytes_read: std::rc::Rc<std::cell::Cell<usize>>,
+        blocked: Option<Arc<BlockedCall>>,
+        on_body_drop: Option<Arc<dyn Fn() + Send + Sync>>,
+        max_read_buffer: Arc<SharedCell<usize>>,
+        bytes_read: Arc<SharedCell<usize>>,
     }
 
     impl Clone for FakeFetch {
@@ -512,6 +532,8 @@ mod tests {
                 on_read: self.on_read.clone(),
                 read_error: self.read_error,
                 transport_error: self.transport_error,
+                blocked: self.blocked.clone(),
+                on_body_drop: self.on_body_drop.clone(),
                 max_read_buffer: self.max_read_buffer.clone(),
                 bytes_read: self.bytes_read.clone(),
             }
@@ -521,25 +543,27 @@ mod tests {
     impl FakeFetch {
         fn new(replies: impl IntoIterator<Item = Reply>) -> Self {
             Self {
-                replies: std::rc::Rc::new(RefCell::new(replies.into_iter().collect())),
-                calls: std::rc::Rc::new(RefCell::new(Vec::new())),
-                requests: std::rc::Rc::new(RefCell::new(Vec::new())),
+                replies: Arc::new(Mutex::new(replies.into_iter().collect())),
+                calls: Arc::new(Mutex::new(Vec::new())),
+                requests: Arc::new(Mutex::new(Vec::new())),
                 on_call: None,
                 on_read: None,
                 read_error: None,
                 transport_error: None,
-                max_read_buffer: std::rc::Rc::new(std::cell::Cell::new(0)),
-                bytes_read: std::rc::Rc::new(std::cell::Cell::new(0)),
+                blocked: None,
+                on_body_drop: None,
+                max_read_buffer: Arc::new(SharedCell::new(0)),
+                bytes_read: Arc::new(SharedCell::new(0)),
             }
         }
 
-        fn with_callback(mut self, callback: impl Fn(usize) + 'static) -> Self {
-            self.on_call = Some(std::rc::Rc::new(callback));
+        fn with_callback(mut self, callback: impl Fn(usize) + Send + Sync + 'static) -> Self {
+            self.on_call = Some(Arc::new(callback));
             self
         }
 
-        fn with_read_callback(mut self, callback: impl Fn() + 'static) -> Self {
-            self.on_read = Some(std::rc::Rc::new(callback));
+        fn with_read_callback(mut self, callback: impl Fn() + Send + Sync + 'static) -> Self {
+            self.on_read = Some(Arc::new(callback));
             self
         }
 
@@ -553,12 +577,23 @@ mod tests {
             self
         }
 
+        fn with_blocked_call(mut self, blocked: Arc<BlockedCall>) -> Self {
+            self.blocked = Some(blocked);
+            self
+        }
+
+        /// Runs when the caller drops a response body, after it has the response.
+        fn with_body_drop_callback(mut self, callback: impl Fn() + Send + Sync + 'static) -> Self {
+            self.on_body_drop = Some(Arc::new(callback));
+            self
+        }
+
         fn calls(&self) -> Vec<String> {
-            self.calls.borrow().clone()
+            self.calls.lock().unwrap().clone()
         }
 
         fn requests(&self) -> Vec<FetchRequest> {
-            self.requests.borrow().clone()
+            self.requests.lock().unwrap().clone()
         }
 
         fn max_read_buffer(&self) -> usize {
@@ -567,36 +602,40 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct TestLog(std::rc::Rc<RefCell<Vec<LogEvent>>>);
+    struct TestLog(Arc<Mutex<Vec<LogEvent>>>);
 
     impl EgressLog for TestLog {
         fn record(&self, event: LogEvent) {
-            self.0.borrow_mut().push(event);
+            self.0.lock().unwrap().push(event);
         }
     }
 
     impl HttpFetch for FakeFetch {
-        fn get<'a>(
-            &'a self,
+        fn get(
+            &self,
             _permit: &Permit,
             request: &FetchRequest,
-        ) -> Result<FetchResponse<'a>, FetchError> {
-            let mut calls = self.calls.borrow_mut();
+        ) -> Result<FetchedResponse, FetchError> {
+            let mut calls = self.calls.lock().unwrap();
             calls.push(request.url.clone());
-            self.requests.borrow_mut().push(request.clone());
+            self.requests.lock().unwrap().push(request.clone());
             if let Some(callback) = &self.on_call {
                 callback(calls.len());
+            }
+            if let Some(blocked) = &self.blocked {
+                blocked.wait_for_release();
+                return Err(FetchError::Connection);
             }
             if let Some(error) = self.transport_error {
                 return Err(error);
             }
-            let reply = self.replies.borrow_mut().pop_front().unwrap_or(Reply {
+            let reply = self.replies.lock().unwrap().pop_front().unwrap_or(Reply {
                 status: 200,
                 location: None,
                 content_encoding: None,
                 body: b"abc".to_vec(),
             });
-            Ok(FetchResponse {
+            Ok(FetchedResponse {
                 status: reply.status,
                 location: reply.location.map(str::to_owned),
                 content_encoding: reply.content_encoding.map(str::to_owned),
@@ -607,18 +646,67 @@ mod tests {
                     error_returned: false,
                     max_read_buffer: self.max_read_buffer.clone(),
                     bytes_read: self.bytes_read.clone(),
+                    on_drop: self.on_body_drop.clone(),
                 }),
             })
         }
     }
 
+    struct BlockedCall {
+        state: Mutex<(bool, bool)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl BlockedCall {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new((false, false)),
+                changed: std::sync::Condvar::new(),
+            }
+        }
+
+        fn wait_for_release(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.0 = true;
+            self.changed.notify_all();
+            let _ = self
+                .changed
+                .wait_timeout_while(state, std::time::Duration::from_secs(5), |state| !state.1)
+                .unwrap();
+        }
+
+        fn wait_until_entered(&self) {
+            let state = self.state.lock().unwrap();
+            let (state, timeout) = self
+                .changed
+                .wait_timeout_while(state, std::time::Duration::from_secs(5), |state| !state.0)
+                .unwrap();
+            assert!(state.0, "the fake transport did not begin its blocked call");
+            assert!(!timeout.timed_out() || state.0);
+        }
+
+        fn release(&self) {
+            self.state.lock().unwrap().1 = true;
+            self.changed.notify_all();
+        }
+    }
+
     struct ObservedReader {
         inner: io::Cursor<Vec<u8>>,
-        callback: Option<std::rc::Rc<dyn Fn()>>,
+        callback: Option<Arc<dyn Fn() + Send + Sync>>,
         error_kind: Option<io::ErrorKind>,
         error_returned: bool,
-        max_read_buffer: std::rc::Rc<std::cell::Cell<usize>>,
-        bytes_read: std::rc::Rc<std::cell::Cell<usize>>,
+        max_read_buffer: Arc<SharedCell<usize>>,
+        bytes_read: Arc<SharedCell<usize>>,
+        on_drop: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    impl Drop for ObservedReader {
+        fn drop(&mut self) {
+            if let Some(callback) = &self.on_drop {
+                callback();
+            }
+        }
     }
 
     impl Read for ObservedReader {
@@ -892,7 +980,7 @@ mod tests {
     #[test]
     fn a_file_appears_only_after_its_check() {
         let temp = TempDir::new();
-        let saw_part_before_final = std::rc::Rc::new(std::cell::Cell::new(false));
+        let saw_part_before_final = Arc::new(SharedCell::new(false));
         let observed = saw_part_before_final.clone();
         let path = temp.path().to_path_buf();
         let fetch = FakeFetch::new([reply(200, None)]).with_read_callback(move || {
@@ -945,6 +1033,70 @@ mod tests {
     }
 
     #[test]
+    fn a_meeting_during_checked_files_prevents_the_receipt() {
+        let temp = TempDir::new();
+        std::fs::write(temp.path().join("ready.bin"), b"abc").unwrap();
+        std::fs::write(temp.path().join("weights.bin"), b"abc").unwrap();
+        let fetch = FakeFetch::new([]);
+        let reads = Arc::new(SharedCell::new(0usize));
+        let policy_reads = reads.clone();
+        let result = run(&TWO_PACK, &fetch, temp.path(), move || {
+            let count = policy_reads.get() + 1;
+            policy_reads.set(count);
+            let mut current = policy();
+            if count > 1 {
+                current.set_session_status(meeting_core::protocol::SessionStatus::Running);
+            }
+            current
+        });
+
+        assert_cause(result, "a meeting is running");
+        assert_eq!(
+            reads.get(),
+            3,
+            "the current policy is re-read before receipt"
+        );
+        assert!(fetch.calls().is_empty());
+        assert_eq!(
+            std::fs::read(temp.path().join("ready.bin")).unwrap(),
+            b"abc"
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join("weights.bin")).unwrap(),
+            b"abc"
+        );
+        assert!(!temp.path().join(".receipt.json").exists());
+    }
+
+    #[test]
+    fn a_cancel_after_the_last_file_prevents_the_receipt() {
+        let temp = TempDir::new();
+        let cancel = crate::CancelToken::default();
+        let cancel_at_drop = cancel.clone();
+        // The only body is dropped after its file is stored.
+        let fetch = FakeFetch::new([reply(200, None)])
+            .with_body_drop_callback(move || cancel_at_drop.cancel());
+        let (guard, _) = client(fetch);
+
+        let result = download_pack(
+            &ENTRY,
+            &PACK,
+            Some(crate::confirmation_for_tests("fixture")),
+            policy,
+            &guard,
+            temp.path(),
+            &cancel,
+        );
+
+        assert_cause(result, "the download was cancelled");
+        assert_eq!(
+            std::fs::read(temp.path().join("weights.bin")).unwrap(),
+            b"abc"
+        );
+        assert!(!temp.path().join(".receipt.json").exists());
+    }
+
+    #[test]
     fn a_wrong_file_is_fetched_again() {
         let temp = TempDir::new();
         std::fs::write(temp.path().join("weights.bin"), b"old").unwrap();
@@ -988,7 +1140,7 @@ mod tests {
         let temp = TempDir::new();
         std::fs::write(temp.path().join(".receipt.json"), b"old receipt").unwrap();
         std::fs::write(temp.path().join("weights.bin"), b"old").unwrap();
-        let receipt_was_gone_before_request = std::rc::Rc::new(std::cell::Cell::new(false));
+        let receipt_was_gone_before_request = Arc::new(SharedCell::new(false));
         let observed = receipt_was_gone_before_request.clone();
         let path = temp.path().to_path_buf();
         let fetch = FakeFetch::new([reply(200, None)]).with_callback(move |_| {
@@ -1055,8 +1207,8 @@ mod tests {
         );
         assert_cause(result, "the host is not allowed");
         assert_eq!(fetch.calls(), [FILES[0].url]);
-        assert_eq!(log.0.borrow().len(), 1);
-        assert_eq!(log.0.borrow()[0].code(), Some("NET-01"));
+        assert_eq!(log.0.lock().unwrap().len(), 1);
+        assert_eq!(log.0.lock().unwrap()[0].code(), Some("NET-01"));
         assert!(!temp.path().join("weights.bin.part").exists());
     }
 
@@ -1147,11 +1299,19 @@ mod tests {
             };
             assert_cause(result, expected);
             if expected == "the host is not allowed" {
-                assert_eq!(log.0.borrow().len(), 1, "{location}: one refusal event");
-                assert_eq!(log.0.borrow()[0].code(), Some("NET-01"), "{location}");
+                assert_eq!(
+                    log.0.lock().unwrap().len(),
+                    1,
+                    "{location}: one refusal event"
+                );
+                assert_eq!(
+                    log.0.lock().unwrap()[0].code(),
+                    Some("NET-01"),
+                    "{location}"
+                );
             } else {
                 assert!(
-                    log.0.borrow().is_empty(),
+                    log.0.lock().unwrap().is_empty(),
                     "{location}: not an egress refusal"
                 );
             }
@@ -1179,8 +1339,12 @@ mod tests {
             );
             assert_cause(result, "the host is not allowed");
             assert_eq!(fetch.calls(), [FILES[0].url], "{location}");
-            assert_eq!(log.0.borrow().len(), 1, "{location}");
-            assert_eq!(log.0.borrow()[0].code(), Some("NET-01"), "{location}");
+            assert_eq!(log.0.lock().unwrap().len(), 1, "{location}");
+            assert_eq!(
+                log.0.lock().unwrap()[0].code(),
+                Some("NET-01"),
+                "{location}"
+            );
         }
     }
 
@@ -1200,7 +1364,10 @@ mod tests {
         );
         assert_cause(result, "the link does not use https");
         assert_eq!(fetch.calls(), [FILES[0].url]);
-        assert!(log.0.borrow().is_empty(), "plain http must not log NET-01");
+        assert!(
+            log.0.lock().unwrap().is_empty(),
+            "plain http must not log NET-01"
+        );
     }
 
     #[test]
@@ -1233,13 +1400,14 @@ mod tests {
     #[test]
     fn a_host_revoked_between_hops_is_refused() {
         let temp = TempDir::new();
-        let shared_policy = std::rc::Rc::new(RefCell::new(policy()));
+        let shared_policy = Arc::new(Mutex::new(policy()));
         let callback_policy = shared_policy.clone();
         let fetch = FakeFetch::new([reply(302, Some("https://second.example.net/next"))])
             .with_callback(move |call| {
                 if call == 1 {
                     callback_policy
-                        .borrow_mut()
+                        .lock()
+                        .unwrap()
                         .revoke_model_host("second.example.net");
                 }
             });
@@ -1248,15 +1416,15 @@ mod tests {
             &ENTRY,
             &PACK,
             Some(crate::confirmation_for_tests("fixture")),
-            || shared_policy.borrow().clone(),
+            move || shared_policy.lock().unwrap().clone(),
             &guard,
             temp.path(),
             &crate::CancelToken::default(),
         );
         assert_cause(result, "the host is not allowed");
         assert_eq!(fetch.calls(), [FILES[0].url]);
-        assert_eq!(log.0.borrow().len(), 1);
-        assert_eq!(log.0.borrow()[0].code(), Some("NET-01"));
+        assert_eq!(log.0.lock().unwrap().len(), 1);
+        assert_eq!(log.0.lock().unwrap()[0].code(), Some("NET-01"));
     }
 
     #[test]
@@ -1523,7 +1691,7 @@ mod tests {
         let mut p = policy();
         p.set_session_status(meeting_core::protocol::SessionStatus::Running);
         assert_cause(
-            run(&PACK, &fetch, temp.path(), || p.clone()),
+            run(&PACK, &fetch, temp.path(), move || p.clone()),
             "a meeting is running",
         );
         assert!(fetch.calls().is_empty());
@@ -1538,7 +1706,7 @@ mod tests {
         let mut p = policy();
         p.set_session_status(meeting_core::protocol::SessionStatus::Running);
         assert_cause(
-            run(&PACK, &fetch, temp.path(), || p.clone()),
+            run(&PACK, &fetch, temp.path(), move || p.clone()),
             "a meeting is running",
         );
         assert!(fetch.calls().is_empty());
@@ -1562,7 +1730,7 @@ mod tests {
             &ENTRY,
             &PACK,
             Some(crate::confirmation_for_tests("fixture")),
-            || p.clone(),
+            move || p.clone(),
             &guard,
             temp.path(),
             &cancel,
@@ -1578,19 +1746,20 @@ mod tests {
     #[test]
     fn a_session_mid_body_stops_the_download() {
         let first_temp = TempDir::new();
-        let first_policy = std::rc::Rc::new(RefCell::new(policy()));
+        let first_policy = Arc::new(Mutex::new(policy()));
         let first_changing = first_policy.clone();
-        let first_reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let first_reads = Arc::new(SharedCell::new(0));
         let first_read_count = first_reads.clone();
         let first_fetch = FakeFetch::new([reply(200, None)]).with_read_callback(move || {
             first_read_count.set(first_read_count.get() + 1);
             first_changing
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .set_session_status(meeting_core::protocol::SessionStatus::Running);
         });
         assert_cause(
-            run(&TWO_PACK, &first_fetch, first_temp.path(), || {
-                first_policy.borrow().clone()
+            run(&TWO_PACK, &first_fetch, first_temp.path(), move || {
+                first_policy.lock().unwrap().clone()
             }),
             "a meeting is running",
         );
@@ -1601,31 +1770,32 @@ mod tests {
         assert!(!first_temp.path().join(".receipt.json").exists());
 
         let second_temp = TempDir::new();
-        let second_policy = std::rc::Rc::new(RefCell::new(policy()));
+        let second_policy = Arc::new(Mutex::new(policy()));
         let second_changing = second_policy.clone();
-        let second_reads = std::rc::Rc::new(RefCell::new(vec![0, 0]));
+        let second_reads = Arc::new(Mutex::new(vec![0, 0]));
         let second_read_count = second_reads.clone();
-        let request_number = std::rc::Rc::new(std::cell::Cell::new(0));
+        let request_number = Arc::new(SharedCell::new(0));
         let current_request = request_number.clone();
         let current_request_for_read = request_number.clone();
         let second_fetch = FakeFetch::new([reply(200, None), reply(200, None)])
             .with_callback(move |number| current_request.set(number))
             .with_read_callback(move || {
                 let request = current_request_for_read.get();
-                second_read_count.borrow_mut()[request - 1] += 1;
+                second_read_count.lock().unwrap()[request - 1] += 1;
                 if request == 2 {
                     second_changing
-                        .borrow_mut()
+                        .lock()
+                        .unwrap()
                         .set_session_status(meeting_core::protocol::SessionStatus::Running);
                 }
             });
         assert_cause(
-            run(&TWO_PACK, &second_fetch, second_temp.path(), || {
-                second_policy.borrow().clone()
+            run(&TWO_PACK, &second_fetch, second_temp.path(), move || {
+                second_policy.lock().unwrap().clone()
             }),
             "a meeting is running",
         );
-        assert_eq!(second_reads.borrow().as_slice(), &[2, 1]);
+        assert_eq!(second_reads.lock().unwrap().as_slice(), &[2, 1]);
         assert_eq!(second_fetch.calls().len(), 2);
         assert_eq!(
             std::fs::read(second_temp.path().join("ready.bin")).unwrap(),
@@ -1639,35 +1809,109 @@ mod tests {
     #[test]
     fn a_timeout_after_a_session_start_is_a_meeting_stop() {
         let temp = TempDir::new();
-        let shared = std::rc::Rc::new(RefCell::new(policy()));
+        let shared = Arc::new(Mutex::new(policy()));
         let changing = shared.clone();
         let fetch = FakeFetch::new([reply(200, None)])
             .with_read_callback(move || {
                 changing
-                    .borrow_mut()
+                    .lock()
+                    .unwrap()
                     .set_session_status(meeting_core::protocol::SessionStatus::Running)
             })
             .with_read_error(io::ErrorKind::TimedOut);
         assert_cause(
-            run(&PACK, &fetch, temp.path(), || shared.borrow().clone()),
+            run(&PACK, &fetch, temp.path(), move || {
+                shared.lock().unwrap().clone()
+            }),
             "a meeting is running",
         );
+    }
+
+    fn assert_request_stop_is_prompt(cancel_download: bool) {
+        let temp = TempDir::new();
+        std::fs::write(temp.path().join("ready.bin"), b"abc").unwrap();
+        let gate = Arc::new(BlockedCall::new());
+        let fetch = FakeFetch::new([]).with_blocked_call(gate.clone());
+        let observed_fetch = fetch.clone();
+        let token = crate::CancelToken::default();
+        let worker_token = token.clone();
+        let current = Arc::new(Mutex::new(policy()));
+        let worker_policy = current.clone();
+        let dest = temp.path().to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let (client, _) = client(fetch);
+            download_pack(
+                entry_for_test_pack(&TWO_PACK),
+                &TWO_PACK,
+                Some(crate::confirmation_for_tests("fixture")),
+                move || worker_policy.lock().unwrap().clone(),
+                &client,
+                &dest,
+                &worker_token,
+            )
+        });
+        gate.wait_until_entered();
+        let started = std::time::Instant::now();
+        if cancel_download {
+            token.cancel();
+        } else {
+            current
+                .lock()
+                .unwrap()
+                .set_session_status(meeting_core::protocol::SessionStatus::Running);
+        }
+        let result = std::sync::mpsc::channel();
+        // The worker handle is joined only after the fake is released; this
+        // channel bounds the caller-side stop latency independently.
+        let (sender, receiver) = result;
+        let joiner = std::thread::spawn(move || sender.send(worker.join()).unwrap());
+        let stopped = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        assert!(stopped.is_ok(), "the stop waited for the blocked request");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let result = stopped.unwrap().unwrap();
+        if cancel_download {
+            assert_cause(result, "the download was cancelled");
+        } else {
+            assert_cause(result, "a meeting is running");
+        }
+        gate.release();
+        joiner.join().unwrap();
+        assert_eq!(observed_fetch.calls().len(), 1, "no later request was sent");
+        assert_eq!(
+            std::fs::read(temp.path().join("ready.bin")).unwrap(),
+            b"abc"
+        );
+        assert!(!temp.path().join("weights.bin.part").exists());
+        assert!(!temp.path().join(".receipt.json").exists());
+    }
+
+    #[test]
+    fn cancel_during_a_blocked_request_returns_without_waiting() {
+        assert_request_stop_is_prompt(true);
+    }
+
+    #[test]
+    fn a_meeting_during_a_blocked_request_returns_without_waiting() {
+        assert_request_stop_is_prompt(false);
     }
 
     #[test]
     fn a_connect_timeout_after_a_session_start_is_a_meeting_stop() {
         let temp = TempDir::new();
-        let shared = std::rc::Rc::new(RefCell::new(policy()));
+        let shared = Arc::new(Mutex::new(policy()));
         let changing = shared.clone();
         let fetch = FakeFetch::new([])
             .with_callback(move |_| {
                 changing
-                    .borrow_mut()
+                    .lock()
+                    .unwrap()
                     .set_session_status(meeting_core::protocol::SessionStatus::Running)
             })
             .with_transport_error(FetchError::Timeout);
         assert_cause(
-            run(&PACK, &fetch, temp.path(), || shared.borrow().clone()),
+            run(&PACK, &fetch, temp.path(), move || {
+                shared.lock().unwrap().clone()
+            }),
             "a meeting is running",
         );
     }
@@ -1675,7 +1919,7 @@ mod tests {
     #[test]
     fn a_short_body_after_a_session_start_is_a_meeting_stop() {
         let temp = TempDir::new();
-        let shared = std::rc::Rc::new(RefCell::new(policy()));
+        let shared = Arc::new(Mutex::new(policy()));
         let changing = shared.clone();
         let fetch = FakeFetch::new([Reply {
             body: Vec::new(),
@@ -1683,11 +1927,14 @@ mod tests {
         }])
         .with_read_callback(move || {
             changing
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .set_session_status(meeting_core::protocol::SessionStatus::Running)
         });
         assert_cause(
-            run(&SHORT_PACK, &fetch, temp.path(), || shared.borrow().clone()),
+            run(&SHORT_PACK, &fetch, temp.path(), move || {
+                shared.lock().unwrap().clone()
+            }),
             "a meeting is running",
         );
     }
@@ -1744,11 +1991,9 @@ mod tests {
             reply(302, Some("https://second.example.net/weights.bin")),
             reply(200, None),
         ])
-        .with_callback(move |call| {
-            if call == 1 {
-                cancel_from_transport.cancel();
-            }
-        });
+        // The redirect answer is dropped after the caller has it and before the
+        // next request, so this cancel lands between the two hops.
+        .with_body_drop_callback(move || cancel_from_transport.cancel());
         let (guard, _) = client(fetch.clone());
 
         let result = download_pack(
@@ -1839,8 +2084,9 @@ mod tests {
                     .expect("pinned table URL has a host")
                     .to_string();
                 chain.push(host);
+                let policy_for_fetch = policy.clone();
                 let mut response = client
-                    .fetch(|| policy.clone(), &url)
+                    .fetch(move || policy_for_fetch.clone(), &|| false, &url)
                     .expect("pinned host is allowed");
                 if response.status == 200 {
                     drop(response);
@@ -1864,7 +2110,10 @@ mod tests {
                 assert_ne!(chain[0], chain[1], "translation chain changes host");
             }
         }
-        assert!(log.0.borrow().is_empty(), "pinned fetch logged a refusal");
+        assert!(
+            log.0.lock().unwrap().is_empty(),
+            "pinned fetch logged a refusal"
+        );
 
         let temp = TempDir::new();
         for (pack, file, entry) in cases {
@@ -1873,11 +2122,12 @@ mod tests {
                 files: std::slice::from_ref(file),
             };
             let dest = temp.path().join(pack.id);
+            let policy_for_download = policy.clone();
             download_pack(
                 &entry,
                 &single_pack,
                 Some(crate::confirmation_for_tests(entry.id)),
-                || policy.clone(),
+                move || policy_for_download.clone(),
                 &client,
                 &dest,
                 &crate::CancelToken::default(),

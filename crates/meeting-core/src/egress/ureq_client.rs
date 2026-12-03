@@ -1,7 +1,7 @@
 //! Private ureq transport configuration. The real transport is kept behind
 //! `egress::real_client` so callers cannot bypass the guard.
 
-use super::{FetchError, FetchRequest, FetchResponse, HttpFetch, Permit};
+use super::{FetchError, FetchRequest, FetchedResponse, HttpFetch, Permit};
 use std::time::Duration;
 
 pub(crate) struct UreqFetch(ureq::Agent);
@@ -56,11 +56,7 @@ fn map_error(error: ureq::Error) -> FetchError {
 }
 
 impl HttpFetch for UreqFetch {
-    fn get<'a>(
-        &'a self,
-        _permit: &Permit,
-        request: &FetchRequest,
-    ) -> Result<FetchResponse<'a>, FetchError> {
+    fn get(&self, _permit: &Permit, request: &FetchRequest) -> Result<FetchedResponse, FetchError> {
         let response = request_builder(&self.0, &request.url)
             .call()
             .map_err(map_error)?;
@@ -74,7 +70,7 @@ impl HttpFetch for UreqFetch {
             .get("content-encoding")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        Ok(FetchResponse {
+        Ok(FetchedResponse {
             status,
             location,
             content_encoding,
