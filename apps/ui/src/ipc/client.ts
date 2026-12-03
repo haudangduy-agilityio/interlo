@@ -29,6 +29,7 @@ import {
   type SetupStatus,
   type StartMeetingArgs,
   type StatusEvent,
+  type TestPhraseResult,
   type VoiceEvent,
 } from "./types";
 
@@ -44,6 +45,7 @@ export interface Client {
   startMeeting(args: StartMeetingArgs): Promise<{ meetingId: string }>;
   stopMeeting(): Promise<{ meetingId: string }>;
   setMute(args: { direction: Direction; muted: boolean }): Promise<void>;
+  playTestPhrase(): Promise<TestPhraseResult>;
   listMeetings(): Promise<MeetingSummary[]>;
   getSettings(): Promise<AppSettings>;
   setSetting(args: { key: SettingKey; value: SettingValue }): Promise<void>;
@@ -118,6 +120,7 @@ export function createClient(transport: Transport, kind: TransportKind = "mock")
     startMeeting: (args) => call("start_meeting", args),
     stopMeeting: () => call("stop_meeting"),
     setMute: (args) => call("set_mute", args),
+    playTestPhrase: () => call("play_test_phrase"),
     listMeetings: () => call("list_meetings"),
     getSettings: () => call("get_settings"),
     setSetting: (args) => call("set_setting", args),

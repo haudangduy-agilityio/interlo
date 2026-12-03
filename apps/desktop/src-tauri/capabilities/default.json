@@ -13,6 +13,7 @@
     "allow-start-meeting",
     "allow-stop-meeting",
     "allow-set-mute",
+    "allow-play-test-phrase",
     "allow-list-meetings",
     "allow-get-settings",
     "allow-set-setting",

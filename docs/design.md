@@ -225,7 +225,6 @@ What is still open:
 |---|---|---|
 | Layout of Live, Meetings and detail, Workspace, settings sheet and dialogs (Setup and the shell are done, TASK-272) | the old single-column layout, restyled with the tokens | the wireframe layout (tickets M1-51a to M1-51e) |
 | `Toggle`, `Field` | not built | the wireframe components (X-50) |
-| Setup: "Play test phrase" | a disabled "Not available yet" button; no playback (owner decision D1 of TASK-280) | plays a test phrase through the headphones once the English voice is ready (#289) |
 | Setup: Models RAM | the caption has no number | the memory the models need (#279) |
 | Top bar: back chip | on the meeting detail page only (owner decision D4 of TASK-280) | the wireframe draws it on every page |
 | Top bar: Live chip clock | keeps counting while the meeting is paused (owner decision D2 of TASK-280) | the wireframe stops the clock while paused |

@@ -442,30 +442,63 @@ describe("Check and finish card (AC-7)", () => {
     ]);
     expect(buttons[0].className).toContain("btn--secondary");
     expect(buttons[1].querySelector("svg")).toBeTruthy();
-    for (const b of buttons.slice(1)) {
-      expect((b as HTMLButtonElement).disabled).toBe(true);
-      expect(b.getAttribute("aria-describedby")).toBeTruthy();
-    }
+    expect((buttons[2] as HTMLButtonElement).disabled).toBe(true);
+    expect(buttons[2].getAttribute("aria-describedby")).toBeTruthy();
     expect((buttons[0] as HTMLButtonElement).disabled).toBe(false);
   });
 
-  // TASK-280 AC-3 (owner decision D1): the real playback is its own ticket.
+  const playButton = () =>
+    within(card("Check and finish")).getByRole("button", {
+      name: /Play test phrase|Loading voice|Playing/,
+    }) as HTMLButtonElement;
+  const hintOf = (button: HTMLElement) =>
+    document.getElementById(button.getAttribute("aria-describedby") ?? "")?.textContent;
+
+  // TASK-289 AC-1
+  it("Play test phrase is enabled when the English voice and the headphones are ready", async () => {
+    const onPlayTest = vi.fn();
+    renderSetup(status({}), { onPlayTest });
+    const button = playButton();
+    expect(button.disabled).toBe(false);
+    expect(button.textContent).toBe("Play test phrase");
+    expect(button.querySelector("svg")).toBeTruthy();
+    expect(button.getAttribute("aria-describedby")).toBeNull();
+    expect(button.title).toBe("");
+    await userEvent.click(button);
+    expect(onPlayTest).toHaveBeenCalledTimes(1);
+  });
+
+  // TASK-289 AC-2
   it.each([
-    ["ready", {}],
-    ["missing", { enV: "missing" }],
-  ] as const)(
-    "Play test phrase is a disabled button described Not available yet when English voices are %s",
-    (_, states) => {
-      renderSetup(status(states));
-      const button = within(card("Check and finish")).getByRole("button", {
-        name: /Play test phrase/,
-      }) as HTMLButtonElement;
-      expect(button.disabled).toBe(true);
-      expect(button.querySelector("svg")).toBeTruthy();
-      const hint = document.getElementById(button.getAttribute("aria-describedby") ?? "");
-      expect(hint?.textContent).toBe("Not available yet");
-    },
-  );
+    ["the English voice is missing", { enV: "missing" }],
+    ["the English voice is installing", { enV: "installing" }],
+    ["the headphones are missing", { phones: "missing" }],
+    ["the headphones have an error", { phones: "error" }],
+  ] as const)("Play test phrase is disabled when %s", (_, states) => {
+    renderSetup(status(states));
+    const button = playButton();
+    expect(button.disabled).toBe(true);
+    expect(hintOf(button)).toBe("Needs the English voice model and headphones.");
+  });
+
+  // TASK-289 AC-3
+  it("Play test phrase is disabled during a meeting", () => {
+    renderSetup(status({}), { meetingActive: true });
+    const button = playButton();
+    expect(button.disabled).toBe(true);
+    expect(hintOf(button)).toBe("Not available during a meeting.");
+  });
+
+  // TASK-289 AC-4, AC-5
+  it.each([
+    ["loading", "Loading voice…"],
+    ["playing", "Playing…"],
+  ] as const)("Play test phrase is disabled and reads %s", (testPhrase, text) => {
+    renderSetup(status({}), { testPhrase });
+    const button = playButton();
+    expect(button.disabled).toBe(true);
+    expect(button.textContent).toBe(text);
+  });
 
   it("has exactly one primary button on the page, Finish setup", () => {
     const { container } = renderSetup(status({}));

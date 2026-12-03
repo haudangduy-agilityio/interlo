@@ -25,6 +25,10 @@ export interface FlakyTransport extends MockTransport {
   heal(cmd: string): void;
   /** The commands that were rejected, in order, so a test can wait for a failure. */
   rejected: readonly string[];
+  /** Every command the UI called, in order. */
+  invoked: readonly string[];
+  /** Keep later calls of `cmd` pending until the returned function runs. */
+  holdCommand(cmd: string): () => void;
 }
 
 /** The mock transport plus a switch to make single commands reject. */
@@ -32,8 +36,13 @@ export function createFlakyTransport(options: MockOptions = {}): FlakyTransport 
   const mock = createMockTransport({ autoEmit: false, ...options });
   const failures = new Map<string, string | IpcError>();
   const rejected: string[] = [];
+  const invoked: string[] = [];
+  const held = new Map<string, Promise<void>>();
   const transport: Transport = {
     invoke: <T,>(cmd: string, args?: Record<string, unknown>) => {
+      invoked.push(cmd);
+      const hold = held.get(cmd);
+      if (hold) return hold.then(() => mock.invoke<T>(cmd, args));
       const failure = failures.get(cmd);
       if (failure === undefined) return mock.invoke<T>(cmd, args);
       rejected.push(cmd);
@@ -45,6 +54,20 @@ export function createFlakyTransport(options: MockOptions = {}): FlakyTransport 
     ...transport,
     emit: mock.emit,
     rejected,
+    invoked,
+    holdCommand: (cmd) => {
+      let release = () => {};
+      held.set(
+        cmd,
+        new Promise<void>((resolve) => {
+          release = () => {
+            held.delete(cmd);
+            resolve();
+          };
+        }),
+      );
+      return () => release();
+    },
     failCommand: (cmd, failure) => void failures.set(cmd, failure),
     heal: (cmd) => void failures.delete(cmd),
   };

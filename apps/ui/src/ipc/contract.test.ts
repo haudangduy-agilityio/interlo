@@ -36,6 +36,7 @@ import {
   type SetupStatus,
   type StartMeetingArgs,
   type StatusEvent,
+  type TestPhraseResult,
   type VoiceEvent,
 } from "./types";
 
@@ -124,6 +125,7 @@ const START_CHECKS = { headphonesConfirmed: true, meetingMicConfirmed: true } sa
   true
 >;
 const MEETING_ID = { meetingId: true } satisfies Record<keyof MeetingIdResult, true>;
+const TEST_PHRASE = { durationMs: true } satisfies Record<keyof TestPhraseResult, true>;
 const CAPTION = {
   lineId: true,
   direction: true,
@@ -179,6 +181,7 @@ describe("IPC contract fixtures: fields", () => {
     expect(keysOf(fixture("app_settings.json"))).toEqual(fields(APP_SETTINGS));
     expect(keysOf(fixture("note.json"))).toEqual(fields(NOTE));
     expect(keysOf(fixture("start_meeting_result.json"))).toEqual(fields(MEETING_ID));
+    expect(keysOf(fixture("test_phrase_result.json"))).toEqual(fields(TEST_PHRASE));
     expect(keysOf(fixture("corrected_line.json"))).toEqual(fields(CORRECTED_LINE));
   });
 
@@ -303,6 +306,7 @@ describe("IPC contract fixtures: errors", () => {
   const EXTRA_ERROR_FIXTURES: Record<string, string> = {
     "ipc_error_licence_not_accepted.json": "INVALID_INPUT",
     "ipc_error_already_downloading.json": "INVALID_INPUT",
+    "ipc_error_no_headphones.json": "START_CHECK_FAILED",
   };
 
   it("every error code has a fixture, and the codes are exactly the UI's list", () => {
@@ -326,6 +330,20 @@ describe("IPC contract fixtures: errors", () => {
     expectKnown("check id", details, START_CHECK_IDS);
     expect(details).toEqual(START_CHECK_IDS.filter((id) => details.includes(id)));
     expect(String(error.message)).toMatch(/^Confirm before starting: .+\.$/);
+  });
+
+  it("the test phrase fixtures are what the mock transport answers", async () => {
+    const ready = sampleModels().map((m) => ({ ...m, state: "ok" as const }));
+    const playing = createClient(createMockTransport({ autoEmit: false, models: ready }));
+    expect(await playing.playTestPhrase()).toEqual(fixture("test_phrase_result.json"));
+    const noHeadphones = createClient(
+      createMockTransport({ autoEmit: false, models: ready, devices: { phones: "missing" } }),
+    );
+    await expect(noHeadphones.playTestPhrase()).rejects.toEqual(
+      fixture("ipc_error_no_headphones.json"),
+    );
+    const details = asRecord(fixture("ipc_error_no_headphones.json")).details;
+    expect(details).toEqual(["headphones"]);
   });
 
   it("the model download error fixture is returned by the mock transport", async () => {

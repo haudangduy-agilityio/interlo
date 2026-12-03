@@ -9,3 +9,4 @@ pub mod notes;
 pub mod settings;
 pub mod setup;
 pub mod start_checks;
+pub mod test_phrase;

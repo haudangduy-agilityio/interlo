@@ -32,10 +32,69 @@ export interface SetupViewProps {
   onDownload: (id: string) => void;
   onCancel?: (id: string) => void;
   canDownloadModels?: boolean;
+  /** Where the test phrase is: idle, waiting for the voice, or sounding. */
+  testPhrase?: TestPhraseState;
+  /** A meeting is starting or running. */
+  meetingActive?: boolean;
+  onPlayTest?: () => void;
 }
+
+export type TestPhraseState = "idle" | "loading" | "playing";
+
+const TEST_PHRASE_TEXT: Record<TestPhraseState, MessageKey> = {
+  idle: "setup.playTest",
+  loading: "setup.playTest.loading",
+  playing: "setup.playTest.playing",
+};
 
 const NO_PROGRESS: Readonly<Record<string, ModelsProgressEvent>> = {};
 const NO_CANCEL = () => {};
+const NO_PLAY = () => {};
+
+/**
+ * Speaks the test phrase on the headphones. It needs the English voice and headphones as the
+ * default output, and never runs beside a meeting. A disabled button says why.
+ */
+function PlayTestButton({
+  items,
+  state,
+  meetingActive,
+  onPlay,
+}: {
+  items: readonly SetupItem[];
+  state: TestPhraseState;
+  meetingActive: boolean;
+  onPlay: () => void;
+}) {
+  const t = useT();
+  const hintId = useId();
+  const ready = (id: SetupItemId) => items.some((i) => i.id === id && i.state === "ok");
+  const hint: MessageKey | null = meetingActive
+    ? "setup.playTest.meeting"
+    : ready("enV") && ready("phones")
+      ? null
+      : "setup.playTest.needs";
+  const disabled = hint !== null || state !== "idle";
+  return (
+    <>
+      <Button
+        onClick={onPlay}
+        disabled={disabled}
+        aria-busy={state === "loading" || undefined}
+        aria-describedby={hint ? hintId : undefined}
+        title={hint ? t(hint) : undefined}
+      >
+        <Icon name="volume" size={14} />
+        {t(TEST_PHRASE_TEXT[state])}
+      </Button>
+      {hint ? (
+        <span id={hintId} className="sr-only">
+          {t(hint)}
+        </span>
+      ) : null}
+    </>
+  );
+}
 
 const STATE_LABEL: Record<SetupItemState, MessageKey> = {
   ok: "setup.state.ok",
@@ -277,6 +336,9 @@ export function SetupView({
   onDownload,
   onCancel = NO_CANCEL,
   canDownloadModels = true,
+  testPhrase = "idle",
+  meetingActive = false,
+  onPlayTest = NO_PLAY,
 }: SetupViewProps) {
   const t = useT();
   const items = status.status === "done" ? status.data.items : [];
@@ -331,10 +393,12 @@ export function SetupView({
               <Card title={t("setup.card.finish.title")} sub={t("setup.card.finish.sub")}>
                 <div className="actions-row">
                   <Button onClick={onRecheck}>{t("setup.recheck")}</Button>
-                  <Button unavailable>
-                    <Icon name="volume" size={14} />
-                    {t("setup.playTest")}
-                  </Button>
+                  <PlayTestButton
+                    items={s.items}
+                    state={testPhrase}
+                    meetingActive={meetingActive}
+                    onPlay={onPlayTest}
+                  />
                   <Button variant="primary" unavailable>
                     {t("setup.finish")}
                   </Button>

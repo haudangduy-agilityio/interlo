@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use audio_io::mic::SystemBackend;
 use audio_io::{
-    HeadphoneOpenError, HeadphoneOutput, ListeningOutput, MicCapture, MicConfig,
-    SystemOutputBackend,
+    read_devices, DeviceInfo, DeviceListError, HeadphoneOpenError, HeadphoneOutput,
+    ListeningOutput, MicCapture, MicConfig, SystemOutputBackend,
 };
 use engine_host::traits::{Recognizer, Synthesizer, Translator, Vad};
 use engine_host::{EngineError, OnnxRecognizer, OnnxSynthesizer, OnnxTranslator, OnnxVad};
@@ -34,6 +34,12 @@ pub trait Machine: Send + Sync {
 
     /// Load the speech engines from the model folder.
     fn engines(&self, folder: &Path) -> Result<LoadedEngines, EngineError>;
+
+    /// Load the English voice alone from the model folder.
+    fn voice(&self, folder: &Path) -> Result<Box<dyn Synthesizer>, EngineError>;
+
+    /// The audio devices as the system lists them now. Opens no microphone.
+    fn output_devices(&self) -> Result<Vec<DeviceInfo>, DeviceListError>;
 
     /// Open the microphone of `config` and start to capture.
     fn open_microphone(&self, config: MicConfig) -> Result<Microphone, OpenFailed>;
@@ -65,6 +71,14 @@ impl Machine for ThisMac {
             translator: Box::new(OnnxTranslator::open(&folder.join("translation"))?),
             synthesizer: Box::new(OnnxSynthesizer::open(&folder.join("voice"))?),
         })
+    }
+
+    fn voice(&self, folder: &Path) -> Result<Box<dyn Synthesizer>, EngineError> {
+        Ok(Box::new(OnnxSynthesizer::open(&folder.join("voice"))?))
+    }
+
+    fn output_devices(&self) -> Result<Vec<DeviceInfo>, DeviceListError> {
+        read_devices().map(|snapshot| snapshot.devices)
     }
 
     fn open_microphone(&self, config: MicConfig) -> Result<Microphone, OpenFailed> {

@@ -35,7 +35,9 @@ type IpcError = {
 };
 ```
 
-`details` for START_CHECK_FAILED holds the ids of the failed per-meeting checks,
+`details` for START_CHECK_FAILED holds the ids of the failed per-meeting checks of
+`start_meeting`, or `["headphones"]` for a `play_test_phrase` that found no headphones or
+could not open them,
 in the fixed order `"headphones"`, `"meetingMic"`, `"meetingApp"`, `"routing"`
 (never empty, no duplicates). Every other code omits the field.
 
@@ -49,6 +51,7 @@ in the fixed order `"headphones"`, `"meetingMic"`, `"meetingApp"`, `"routing"`
 | cancel_model_download | `{ id }` | nothing | INVALID_INPUT (unknown id) |
 | start_meeting | `{ mode: "off" \| "listen" \| "speak" \| "both", meetingAppId: string, checks: { headphonesConfirmed: boolean, meetingMicConfirmed: boolean } }` | `{ meetingId }` | INVALID_INPUT (unknown mode), NOT_IMPLEMENTED (modes `off` and `listen`: `This mode is not available yet.`), MEETING_RUNNING, SETUP_INCOMPLETE, START_CHECK_FAILED (a meeting app id that is empty, longer than 64 characters or holds a control character fails the "meeting app chosen" check), START_FAILED, NO_MEETING (a stop came before the session ran, or a new load of the main page replaced the page that asked) |
 | stop_meeting | none | `{ meetingId }` | NO_MEETING (no session). Ok also while a start is still pending |
+| play_test_phrase | none | `{ durationMs }`: how long the play holds the headphones, the phrase and 0.5 s after it; the next play is accepted after it | MEETING_RUNNING (`A meeting is running.`; also when a Start takes the test while the voice loads), INVALID_INPUT (`The test phrase is already playing.`), MODEL_ERROR (`A model file failed its check.` for the voice pack; `The English voice could not be loaded.` when the voice cannot load or speak, or the policy refuses it), START_CHECK_FAILED with `details: ["headphones"]` (`No headphones detected. Connect headphones, then press Re-check.` when the default output is not headphones or the device list cannot be read; `The headphone output could not be opened.`). The first that applies, in this order. A `demo-data` build has no voice and answers MODEL_ERROR (`The English voice could not be loaded.`) |
 | set_mute | `{ direction: "out" \| "in", muted }` | nothing | NO_MEETING (no meeting runs, or one is still starting), NOT_IMPLEMENTED (a meeting runs: `Muting is not available yet.`; muting is not built, so it never answers Ok) |
 | list_meetings | none | `MeetingSummary[]`, newest first | NOT_IMPLEMENTED (default build) |
 | get_settings | none | `AppSettings` | NOT_IMPLEMENTED (default build) |
@@ -161,6 +164,8 @@ Behaviour rules:
   fixed order and with ", ", the texts of the failed checks: `headphones in use`,
   `meeting app microphone set to Interlo`, `meeting app chosen`,
   `capture and voice output on separate devices`. `details` holds the failed ids.
+  This message rule is for `start_meeting`; `play_test_phrase` uses the messages of its
+  own row.
   The UI shows `headphones` and `meetingMic` with a confirm control and the other two as
   fix steps.
 - `set_mute`: returns NO_MEETING when no meeting runs. The mute state is not stored yet.

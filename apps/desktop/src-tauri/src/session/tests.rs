@@ -1376,11 +1376,12 @@ fn rust_files(root: &str, folder: &str) -> Vec<String> {
 const SCANNED_FOLDERS: [&str; 2] = ["crates/engine-host/src", "crates/playback/src"];
 
 /// The files of the shell and of the audio output that hold them.
-const SCANNED_FILES: [&str; 10] = [
+const SCANNED_FILES: [&str; 11] = [
     "apps/desktop/src-tauri/src/events.rs",
     "apps/desktop/src-tauri/src/session/controller.rs",
     "apps/desktop/src-tauri/src/session/engines.rs",
     "apps/desktop/src-tauri/src/session/machine.rs",
+    "apps/desktop/src-tauri/src/session/test_phrase.rs",
     "apps/desktop/src-tauri/src/session/voice.rs",
     "crates/audio-io/src/headphone_output.rs",
     "crates/audio-io/src/output.rs",
@@ -1390,12 +1391,16 @@ const SCANNED_FILES: [&str; 10] = [
 ];
 
 /// The only such lines in the scanned files, each exactly as written and in the
-/// order of the paths: the name of an event, a constant message, and reads of
+/// order of the paths: the name of an event, constant messages, and reads of
 /// model files.
-const ALLOWED_LINES: [(&str, &str); 7] = [
+const ALLOWED_LINES: [(&str, &str); 8] = [
     (
         "apps/desktop/src-tauri/src/events.rs",
         r#"eprintln!("emit failed: {name}");"#,
+    ),
+    (
+        "apps/desktop/src-tauri/src/session/test_phrase.rs",
+        r#"eprintln!("test phrase: {code}");"#,
     ),
     (
         "crates/engine-host/src/live_chain.rs",

@@ -69,7 +69,7 @@ with a code.
 | updater (planned, M4-15; the code location is decided in that task) | Update check, background download, signature check with the updater's own key, the "Restart to update" state (D-61, ADR 0015) | Background task | Check or download while a meeting runs; restart the app during a meeting; send more than the request for the manifest file; install an update with a wrong signature; open a connection outside the policy-owned client |
 | driver installer (planned, M1; the code location is decided in that task) | One-press install of the virtual audio driver: native confirmation, pinned download, SHA-256 check, administrator prompt, device wait, loopback test (D-69, ADR 0016) | Background task; the shell shows the dialogs | Bundle or redistribute the installer; take a URL from the webview; run an installer that failed its hash; see the administrator password |
 | integration-tests | Cross-crate tests only: capture, journal replay, pipeline, records, settings, meeting delete down to the file bytes | Test threads | Ship code, or hold logic that belongs to a crate |
-| interlo-desktop (apps/desktop/src-tauri) | Tauri bridge: commands for control, channels for streams; the one session (start, stop, load, capture, headphone output, voice events, policy status) and the check of the model files at launch; opens the database at start; stops an active session when the main page starts loading and refuses a start that asked before that load | Async handlers; slow session work on blocking threads; per session a player thread that ticks the voice player | Send settings or keys to the webview; allow broad capabilities; load a model file that failed its check; allow a download during a session; play the voice on a device that failed the headphones check, or after the session ended |
+| interlo-desktop (apps/desktop/src-tauri) | Tauri bridge: commands for control, channels for streams; the one session (start, stop, load, capture, headphone output, voice events, policy status), the test phrase of the Setup screen (voice engine alone, default headphones only, cut by a Start) and the check of the model files at launch; opens the database at start; stops an active session when the main page starts loading and refuses a start that asked before that load | Async handlers; slow session work on blocking threads; per session a player thread that ticks the voice player; per test phrase a player thread and a timer thread that closes its output | Send settings or keys to the webview; allow broad capabilities; load a model file that failed its check; allow a download during a session; play the voice on a device that failed the headphones check, or after the session ended |
 
 ## Audio adapter boundary
 
@@ -191,6 +191,21 @@ recognition thread -> translation thread -> voice thread (engine-host)
   under the phase lock. It never joins the player thread there: that thread takes
   the chain gate and then the phase lock. `record_voice` takes the chain gate, so it
   is never called inside a sink call or under the phase lock.
+- **Test phrase.** The Setup button (`play_test_phrase`, TASK-289) runs only while no
+  session exists. It checks the voice pack, loads the voice engine alone into its own
+  registry (the privacy policy admits it there and again at the call), makes one fixed
+  English sentence, reads the device list and opens the default output only when it is
+  headphones. The sentence goes through the same player as a meeting sentence, on its
+  own player thread. A timer thread closes the output 0.5 s after the sentence; the
+  answer's `durationMs` includes those 0.5 s. A play that comes after that length
+  closes the old output itself, so a late timer thread never refuses it. A player
+  failure after the answer has no screen to go to: it goes to the log as a fixed
+  code (`test phrase: output lost`, `not spoken`, `player stopped`), never with the
+  sentence. A Start takes the test slot under the
+  phase lock and closes the test output before its own session opens the headphones;
+  a play still loading then answers `MEETING_RUNNING`. The output is always closed
+  while the slot lock is held, so no Start or play finds the slot free while it is
+  open. Lock order: phase, then the test slot.
 
 ## UI features (apps/ui/src/features)
 

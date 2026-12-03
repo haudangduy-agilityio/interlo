@@ -139,6 +139,8 @@ export type CancelModelDownloadArgs = { id: string };
 export type StartChecks = { headphonesConfirmed: boolean; meetingMicConfirmed: boolean };
 export type StartMeetingArgs = { mode: MeetingMode; meetingAppId: string; checks: StartChecks };
 export type MeetingIdResult = { meetingId: string };
+/** How long the test phrase sounds. */
+export type TestPhraseResult = { durationMs: number };
 export type SetMuteArgs = { direction: Direction; muted: boolean };
 export type SetSettingArgs = { key: SettingKey; value: SettingValue };
 export type AddNoteArgs = { text: string; tag: string | null };
@@ -160,6 +162,7 @@ export interface CommandMap {
   start_meeting: { args: StartMeetingArgs; result: MeetingIdResult };
   stop_meeting: { args: undefined; result: MeetingIdResult };
   set_mute: { args: SetMuteArgs; result: void };
+  play_test_phrase: { args: undefined; result: TestPhraseResult };
   list_meetings: { args: undefined; result: MeetingSummary[] };
   get_settings: { args: undefined; result: AppSettings };
   set_setting: { args: SetSettingArgs; result: void };

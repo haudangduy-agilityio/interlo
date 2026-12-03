@@ -1,0 +1,5 @@
+{
+  "code": "START_CHECK_FAILED",
+  "message": "No headphones detected. Connect headphones, then press Re-check.",
+  "details": ["headphones"]
+}
