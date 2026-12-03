@@ -9,7 +9,8 @@ import type {
 import { useId, useState, type ReactNode } from "react";
 import { useT, type MessageKey } from "../../shared/i18n";
 import type { Async } from "../../shared/useAsync";
-import { ModelDownloadControl } from "../models";
+import { ModelDownloadControl, ModelProgressLine, isModelActive } from "../models";
+import { withNoBreak } from "./noBreak";
 import {
   ActionErrorBanner,
   AsyncContent,
@@ -63,10 +64,11 @@ const VIRTUAL_MIC_STEPS: readonly MessageKey[] = ["setup.step1", "setup.step2", 
 
 function SetupSteps() {
   const t = useT();
+  const recheck = t("setup.recheck");
   return (
     <ol className="steps" aria-label={t("setup.stepsLabel")}>
       {VIRTUAL_MIC_STEPS.map((step) => (
-        <li key={step}>{t(step)}</li>
+        <li key={step}>{withNoBreak(t(step), recheck)}</li>
       ))}
     </ol>
   );
@@ -141,18 +143,25 @@ function StateChip({ state }: { state: SetupItemState }) {
 function ItemRow({ n, item, progress, onDownload, onCancel, canDownloadModels }: ItemRowProps) {
   const [stepsOpen, setStepsOpen] = useState(false);
   const t = useT();
+  const recheck = t("setup.recheck");
   const text = ROW_TEXT[item.id];
-  const notReady = item.state === "missing" || item.state === "error";
+  // A running download is "installing" even when the list has not caught up yet.
+  const event = progress[item.id];
+  const running = item.group === "models" && isModelActive(item.state, event);
+  const state: SetupItemState = running ? "installing" : item.state;
+  const notReady = state === "missing" || state === "error";
   const needsSteps = item.id === "vmic" && notReady;
   const downloadBlocked = item.group === "models" && notReady && !canDownloadModels;
-  const fixKey = downloadBlocked ? "models.downloadUnavailable" : setupFixKey(item);
+  const fixKey = downloadBlocked
+    ? "models.downloadUnavailable"
+    : setupFixKey({ id: item.id, state });
   // Microphone and meeting audio have no behaviour yet: the button is drawn, disabled.
   const grant = item.id === "mic" ? "setup.grantAccess" : "setup.install";
   const stubbed = (item.id === "mic" || item.id === "capture") && notReady;
   return (
     <StepRow
       mark={String(n)}
-      done={item.state === "ok"}
+      done={state === "ok"}
       title={t(text.title)}
       desc={
         <>
@@ -168,15 +177,17 @@ function ItemRow({ n, item, progress, onDownload, onCancel, canDownloadModels }:
       more={
         <>
           {item.detail ? <div className="step__detail muted">{item.detail}</div> : null}
-          {item.state !== "ok" ? <p className="setup-fix muted">{t(fixKey)}</p> : null}
+          {state !== "ok" ? (
+            <p className="setup-fix muted">{withNoBreak(t(fixKey), recheck)}</p>
+          ) : null}
         </>
       }
       act={
         <>
-          {item.state === "missing" ? (
+          {state === "missing" ? (
             <span className="sr-only">{t(STATE_LABEL.missing)}</span>
           ) : (
-            <StateChip state={item.state} />
+            <StateChip state={state} />
           )}
           {stubbed ? (
             <Button size="sm" unavailable>
@@ -188,7 +199,7 @@ function ItemRow({ n, item, progress, onDownload, onCancel, canDownloadModels }:
               id={item.id}
               label={t(SETUP_ITEM_LABEL_KEY[item.id])}
               state={item.state}
-              event={progress[item.id]}
+              event={event}
               onDownload={onDownload}
               onCancel={onCancel}
               unavailable={!canDownloadModels}
@@ -202,7 +213,18 @@ function ItemRow({ n, item, progress, onDownload, onCancel, canDownloadModels }:
           ) : null}
         </>
       }
-      below={needsSteps && stepsOpen ? <SetupSteps /> : null}
+      below={
+        <>
+          {running ? (
+            <ModelProgressLine
+              label={t(SETUP_ITEM_LABEL_KEY[item.id])}
+              event={event}
+              onCancel={() => onCancel(item.id)}
+            />
+          ) : null}
+          {needsSteps && stepsOpen ? <SetupSteps /> : null}
+        </>
+      }
     />
   );
 }

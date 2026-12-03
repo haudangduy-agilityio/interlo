@@ -3,7 +3,12 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ModelsProgressEvent } from "../../ipc/types";
-import { ModelDownloadControl, type ModelDownloadControlProps } from "./ModelDownloadControl";
+import {
+  ModelDownloadControl,
+  ModelProgressLine,
+  isModelActive,
+  type ModelDownloadControlProps,
+} from "./ModelDownloadControl";
 
 afterEach(cleanup);
 
@@ -67,5 +72,40 @@ describe("ModelDownloadControl", () => {
     setup({ state: "error", event: { ...downloading, state: "error" } });
     expect(screen.getByRole("button", { name: "Download English voice model" })).toBeTruthy();
     expect(screen.queryByRole("progressbar")).toBeNull();
+  });
+});
+
+// TASK-280 AC-2: the compact control (a Setup row) never holds the progress line.
+describe("ModelDownloadControl compact", () => {
+  it("renders the Download button only, and nothing while a download runs", () => {
+    const missing = setup({ state: "missing", compact: true });
+    expect(screen.getByRole("button", { name: "Download English voice model" })).toBeTruthy();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    missing.unmount();
+    const { container } = setup({ state: "installing", event: downloading, compact: true });
+    expect(container.innerHTML).toBe("");
+  });
+});
+
+describe("isModelActive and ModelProgressLine", () => {
+  it("is active when the list says downloading or installing, or an event runs", () => {
+    expect(isModelActive("downloading", undefined)).toBe(true);
+    expect(isModelActive("installing", undefined)).toBe(true);
+    expect(isModelActive("missing", downloading)).toBe(true);
+    expect(isModelActive("missing", undefined)).toBe(false);
+    expect(isModelActive("error", { ...downloading, state: "error" })).toBe(false);
+    expect(isModelActive("ok", downloading)).toBe(false);
+  });
+
+  it("draws the progress bar and Cancel, and Cancel calls back with nothing else", async () => {
+    const onCancel = vi.fn();
+    render(
+      <ModelProgressLine label="English voice model" event={downloading} onCancel={onCancel} />,
+    );
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("25");
+    await userEvent.click(
+      screen.getByRole("button", { name: "Cancel download English voice model" }),
+    );
+    expect(onCancel).toHaveBeenCalledTimes(1);
   });
 });
