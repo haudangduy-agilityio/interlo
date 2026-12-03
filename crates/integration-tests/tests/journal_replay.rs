@@ -137,12 +137,43 @@ impl EventLog for FileLog {
     }
 }
 
+/// The folder of a test's journal. The journal holds line text, so the folder
+/// goes on every way out of a test, also when an assert fails.
+struct RunFolder(PathBuf);
+
+impl RunFolder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("interlo-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for RunFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_journal_folder_goes_when_an_assert_fails() {
+    let mut left = None;
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let folder = RunFolder::new("failed-replay");
+        fs::write(folder.0.join("journal.db"), "text").unwrap();
+        left = Some(folder.0.clone());
+        panic!("a failed assert");
+    }));
+    assert!(failed.is_err());
+    assert!(!left.unwrap().exists());
+}
+
 #[test]
 fn live_view_equals_replay_of_a_stored_journal() {
-    let dir = std::env::temp_dir().join(format!("interlo-live-replay-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("journal.db");
+    // Declared first, so it is removed after the store is closed.
+    let folder = RunFolder::new("live-replay");
+    let file = folder.0.join("journal.db");
 
     let mut recorder =
         CaptionRecorder::new("meeting-1", Box::new(FileLog(Store::open(&file).unwrap())));
@@ -189,6 +220,4 @@ fn live_view_equals_replay_of_a_stored_journal() {
         assert_eq!(view.apply(env), Applied::Applied, "event {}", env.event_id);
     }
     assert_eq!(view.captions(), live);
-    drop(reopened);
-    fs::remove_dir_all(&dir).unwrap();
 }

@@ -674,7 +674,9 @@ fn voice_event(line: u64, status: VoiceStatus, delay_ms: Option<u64>) -> VoiceEv
 mod tests {
     use super::*;
     use crate::events::TargetStatus;
-    use crate::session::testing::{until, ReleaseOnDrop, Rig, VoiceScript, SENTENCE_SAMPLES};
+    use crate::session::testing::{
+        memory_store, until, ReleaseOnDrop, Rig, VoiceScript, SENTENCE_SAMPLES,
+    };
     use std::thread;
 
     /// A feed that no session holds: it writes no journal.
@@ -770,6 +772,45 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(120));
         assert_eq!(rig.events.all(), before);
+    }
+
+    #[test]
+    fn a_chain_result_after_stop_writes_no_journal_row() {
+        let store = memory_store();
+        let rig = Rig::with_store(Some(Arc::clone(&store)));
+        rig.start().unwrap();
+        let feed = match &*rig.session.shared.phase() {
+            Phase::Running { feed, .. } => Arc::clone(feed),
+            _ => panic!("the session does not run"),
+        };
+        let mut old = Forward {
+            shared: Arc::downgrade(&rig.session.shared),
+            id: "m1".to_string(),
+            events: Arc::new(rig.events.clone()),
+            feed,
+        };
+        let line = |line_id| Caption {
+            line_id,
+            text: "một câu".to_string(),
+            delay_ms: 0,
+        };
+        let rows = || store.lock().unwrap().journal().load("m1").unwrap().len();
+        old.caption(line(9_001));
+        assert_eq!(rows(), 1, "a running session journals its line");
+        rig.stop().unwrap();
+        let before = rig.events.all();
+
+        old.caption(line(9_002));
+        // The line is known and has no translation yet: only the stop rules it out.
+        old.translation(Translation {
+            line_id: 9_001,
+            source_text: "một câu".to_string(),
+            source_delay_ms: 0,
+            outcome: TranslationOutcome::Failed,
+        });
+
+        assert_eq!(rows(), 1, "no row after the stop");
+        assert_eq!(rig.events.all(), before, "and no event");
     }
 
     /// The lines with an English text, in the order they got it.
