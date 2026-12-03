@@ -123,7 +123,7 @@ describe("Setup: missing virtual microphone", () => {
     await user.click(screen.getByRole("button", { name: "Show setup steps" }));
     const steps = screen.getByRole("list", { name: "Setup steps" });
     expect(within(steps).getAllByRole("listitem").length).toBeGreaterThanOrEqual(3);
-    expect(steps.textContent).toContain("Check again");
+    expect(steps.textContent).toContain("Re-check");
 
     await user.click(screen.getByRole("button", { name: "Hide setup steps" }));
     expect(screen.queryByRole("list", { name: "Setup steps" })).toBeNull();

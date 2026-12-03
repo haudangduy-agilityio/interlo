@@ -15,6 +15,8 @@ const COMMANDS: &[&str] = &[
     "set_setting",
     "list_notes",
     "add_note",
+    "correct_line",
+    "revert_line_correction",
 ];
 
 fn main() {

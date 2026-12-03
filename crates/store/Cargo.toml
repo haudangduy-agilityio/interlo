@@ -13,3 +13,7 @@ meeting-core = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# `trace` is for the test that counts the statements of one read.
+rusqlite = { workspace = true, features = ["functions", "trace"] }

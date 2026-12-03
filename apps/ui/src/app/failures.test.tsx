@@ -24,7 +24,7 @@ describe("failures stay on the page", () => {
 
     transport.heal("download_model");
     await user.click(within(alert).getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText("Setup is complete.")).toBeTruthy();
+    expect(await screen.findByText("8 of 8 ready")).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -112,7 +112,7 @@ describe("Live start banner", () => {
     await user.click(screen.getByRole("button", { name: "Open Setup" }));
     await user.click(await screen.findByRole("button", { name: "Download English voice model" }));
     await acceptLicenceAndDownload(user);
-    expect(await screen.findByText("Setup is complete.")).toBeTruthy();
+    expect(await screen.findByText("8 of 8 ready")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Live meeting" }));
 
     await liveStartButton();
@@ -125,7 +125,7 @@ describe("Live start banner", () => {
     await confirmStartPanel(user);
     expect(await screen.findByText(/^Finish setup first/)).toBeTruthy();
 
-    await user.click(screen.getByRole("button", { name: "Today" }));
+    await user.click(screen.getByRole("button", { name: "Home" }));
     await user.click(screen.getByRole("button", { name: "Live meeting" }));
     await liveStartButton();
     expect(screen.queryByText(/^Finish setup first/)).toBeNull();

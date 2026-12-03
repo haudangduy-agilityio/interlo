@@ -17,12 +17,20 @@ pub(crate) struct Migration {
 }
 
 /// The migrations of this build, in version order.
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "schema_v1",
-    incompatible: false,
-    sql: include_str!("../migrations/0001_schema_v1.sql"),
-}];
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "schema_v1",
+        incompatible: false,
+        sql: include_str!("../migrations/0001_schema_v1.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "corrections",
+        incompatible: false,
+        sql: include_str!("../migrations/0002_corrections.sql"),
+    },
+];
 
 /// Schema version that this build writes, stored in `PRAGMA user_version`.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS[MIGRATIONS.len() - 1].version;
@@ -143,7 +151,7 @@ mod tests {
 
     const NOW_MS: u64 = 1_800_000_000_000;
 
-    const TABLES: [&str; 14] = [
+    const TABLES: [&str; 15] = [
         "meetings",
         "utterances",
         "speakers",
@@ -158,16 +166,19 @@ mod tests {
         "events",
         "schema_migrations",
         "notes_fts",
+        "utterance_corrections",
     ];
 
-    fn assert_new_schema_v1(s: &Store, case: &str) {
-        assert_eq!(s.schema_version().unwrap(), 1, "{case}");
+    fn assert_new_schema(s: &Store, case: &str) {
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION, "{case}");
         let found = records(s.conn());
-        assert_eq!(found.len(), 1, "{case}: {found:?}");
-        let (version, name, applied_ms, incompatible) = &found[0];
-        assert_eq!((*version, name.as_str()), (1, "schema_v1"), "{case}");
-        assert!(*applied_ms > 0, "{case}: {applied_ms}");
-        assert_eq!(*incompatible, 0, "{case}");
+        assert_eq!(found.len(), 2, "{case}: {found:?}");
+        for (record, expected) in found.iter().zip([(1, "schema_v1"), (2, "corrections")]) {
+            let (version, name, applied_ms, incompatible) = record;
+            assert_eq!((*version, name.as_str()), expected, "{case}");
+            assert!(*applied_ms > 0, "{case}: {applied_ms}");
+            assert_eq!(*incompatible, 0, "{case}");
+        }
         for table in TABLES {
             let found: i64 = s
                 .conn()
@@ -190,9 +201,19 @@ mod tests {
         assert_eq!(secure_delete, 1, "{case}: search index secure delete");
     }
 
+    /// The migration list of a build that holds only migration 1.
+    fn v1() -> &'static [Migration] {
+        &MIGRATIONS[..1]
+    }
+
+    /// Open as a build that holds only migration 1 does.
+    fn open_v1(db: &Path) -> Result<Store, StoreError> {
+        Store::open_with(db, v1(), NOW_MS, rebuild_all)
+    }
+
     /// A version-1 database with one meeting row, closed cleanly.
     fn closed_v1(db: &Path) {
-        let s = Store::open(db).unwrap();
+        let s = open_v1(db).unwrap();
         s.insert_meeting("m_old", "kept", 1).unwrap();
     }
 
@@ -245,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_or_empty_file_opens_at_version_1_with_one_record() {
+    fn a_new_or_empty_file_opens_at_version_2_with_one_record_per_migration() {
         for (empty_file, empty_log) in [(false, false), (true, false), (false, true), (true, true)]
         {
             let case = format!("empty file {empty_file}, empty log {empty_log}");
@@ -258,7 +279,7 @@ mod tests {
                 std::fs::write(wal_of(&db), b"").unwrap();
             }
             let s = Store::open(&db).unwrap_or_else(|e| panic!("{case}: {e}"));
-            assert_new_schema_v1(&s, &case);
+            assert_new_schema(&s, &case);
         }
     }
 
@@ -277,7 +298,7 @@ mod tests {
 
         let s = Store::open(&db).unwrap();
 
-        assert_new_schema_v1(&s, "header only");
+        assert_new_schema(&s, "header only");
     }
 
     #[test]
@@ -291,7 +312,7 @@ mod tests {
             schema_of(&conn)
         };
 
-        let s = Store::open(&db).unwrap();
+        let s = open_v1(&db).unwrap();
 
         let old: String = s
             .conn()
@@ -323,7 +344,7 @@ mod tests {
             .unwrap();
         assert_eq!(read_back, ("written".to_string(), "line".to_string()));
         assert_eq!(s.journal().load("m_new").unwrap(), [written]);
-        assert_eq!(s.schema_version().unwrap(), 2);
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(schema_of(s.conn()), before);
     }
 
@@ -340,10 +361,38 @@ mod tests {
         }
         let before = bytes(&db).unwrap();
 
-        assert_incompatible(Store::open(&db), 2);
+        assert_incompatible(open_v1(&db), 2);
 
         assert!(bytes(&db).unwrap() == before, "the database file changed");
         assert!(bytes(&wal_of(&db)).is_none(), "a log appeared");
+    }
+
+    #[test]
+    fn a_database_two_versions_ahead_and_incompatible_is_refused_by_this_build() {
+        let dir = TempDir::new();
+        let db = dir.db();
+        drop(Store::open(&db).unwrap());
+        {
+            let conn = plain(&db);
+            conn.pragma_update(None, "journal_mode", "DELETE").unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (3, 'later', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let before = bytes(&db).unwrap();
+
+        assert!(matches!(
+            Store::open(&db),
+            Err(StoreError::IncompatibleSchema {
+                found: 3,
+                supported: 2
+            })
+        ));
+
+        assert!(bytes(&db).unwrap() == before, "the database file changed");
     }
 
     #[test]
@@ -354,7 +403,7 @@ mod tests {
         let main_before = bytes(&db).unwrap();
         let log_before = bytes(&wal_of(&db)).unwrap();
 
-        assert_incompatible(Store::open(&db), 2);
+        assert_incompatible(open_v1(&db), 2);
 
         assert!(
             bytes(&db).unwrap() == main_before,
@@ -374,14 +423,14 @@ mod tests {
         make_newer(&plain(&db), 3, &[(2, 1), (3, 0)]);
         let before = bytes(&db).unwrap();
 
-        assert_incompatible(Store::open(&db), 3);
+        assert_incompatible(open_v1(&db), 3);
         assert!(bytes(&db).unwrap() == before, "the database file changed");
 
         let dir = TempDir::new();
         let db = dir.db();
         closed_v1(&db);
         make_newer(&plain(&db), 3, &[(2, 0), (3, 0)]);
-        let s = Store::open(&db).unwrap();
+        let s = open_v1(&db).unwrap();
         assert_eq!(s.schema_version().unwrap(), 3);
     }
 
@@ -395,7 +444,7 @@ mod tests {
             .unwrap();
         assert_eq!(changed, 1, "precondition");
 
-        let s = Store::open(&db).unwrap();
+        let s = open_v1(&db).unwrap();
 
         assert_eq!(s.schema_version().unwrap(), 1);
     }
@@ -416,7 +465,7 @@ mod tests {
             .unwrap();
         let before = bytes(&db).unwrap();
 
-        assert_incompatible(Store::open(&db), 2);
+        assert_incompatible(open_v1(&db), 2);
 
         assert!(bytes(&db).unwrap() == before, "the database file changed");
     }
@@ -466,7 +515,7 @@ mod tests {
             plain(&db).execute_batch(change).unwrap();
             let before = bytes(&db).unwrap();
 
-            let result = Store::open(&db);
+            let result = open_v1(&db);
 
             assert!(
                 matches!(result, Err(StoreError::UnknownSchema { found }) if found == expected),
@@ -514,7 +563,7 @@ mod tests {
         // (b) a version-1 database whose row is still in the log.
         let dir = TempDir::new();
         let db = dir.db();
-        drop(Store::open(&db).unwrap());
+        drop(open_v1(&db).unwrap());
         leave_row_in_log(&db);
         assert!(!bytes(&wal_of(&db)).unwrap().is_empty(), "precondition");
         let main_before = bytes(&db).unwrap();
@@ -548,7 +597,7 @@ mod tests {
         closed_v1(&db);
 
         let first = Store::open_with(&db, &list, NOW_MS, rebuild_all).unwrap();
-        assert_eq!(first.schema_version().unwrap(), 2);
+        assert_eq!(first.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(
             records(first.conn())[1],
             (2, "extra".to_string(), ms_to_sql(NOW_MS).unwrap(), 1)
@@ -573,7 +622,7 @@ mod tests {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
 
-        assert_incompatible(Store::open(&db), 2);
+        assert_incompatible(open_v1(&db), 2);
 
         assert_eq!(mode_of(&db), 0o600, "database file");
         assert_eq!(mode_of(&wal_of(&db)), 0o600, "-wal file");
@@ -746,6 +795,160 @@ mod tests {
         assert!(!gone.exists(), "a folder was created");
     }
 
+    /// The tables that migration 1 creates, with their rows as plain values.
+    const V1_TABLES: [&str; 13] = [
+        "meetings",
+        "utterances",
+        "speakers",
+        "summaries",
+        "insights",
+        "tags",
+        "notes",
+        "tasks",
+        "jobs",
+        "models",
+        "settings",
+        "events",
+        "schema_migrations",
+    ];
+
+    fn rows_of(conn: &Connection, table: &str) -> Vec<Vec<Value>> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM {table} ORDER BY 1"))
+            .unwrap();
+        let width = stmt.column_count();
+        let rows = stmt
+            .query_map([], |r| (0..width).map(|i| r.get::<_, Value>(i)).collect())
+            .unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    /// One row in every table that migration 1 creates (the journal included).
+    fn fill_v1(s: &Store) {
+        s.conn()
+            .execute_batch(
+                "INSERT INTO meetings VALUES ('m1', 'kept', 1, NULL);
+                 INSERT INTO utterances (id, meeting_id, source_id, start_ms, end_ms, status,
+                     language, revision, text)
+                     VALUES ('u1', 'm1', 'incoming', 0, 1, 'final', 'en', 1, 'saved line');
+                 INSERT INTO speakers VALUES ('m1', 'sp1', 'Ann');
+                 INSERT INTO summaries VALUES ('s1', 'm1', 'body', 5);
+                 INSERT INTO insights VALUES ('i1', 'm1', 'kind', 'body', '[\"u1\"]');
+                 INSERT INTO tags VALUES ('work');
+                 INSERT INTO notes (id, meeting_id, text, tag, created_ms)
+                     VALUES ('n1', 'm1', 'note', 'work', 6);
+                 INSERT INTO tasks VALUES ('t1', 'm1', 'task', 7, 'open');
+                 INSERT INTO jobs (id, meeting_id, kind, state, run_at_ms)
+                     VALUES ('j1', 'm1', 'summary', 'queued', 8);
+                 INSERT INTO models VALUES ('mod1', 'https://example.test/m', 'ab', 3, 9);
+                 INSERT INTO settings VALUES ('k', 'v');",
+            )
+            .unwrap();
+        s.journal()
+            .append(&event("e1", "m1", 1, "saved line"))
+            .unwrap();
+    }
+
+    #[test]
+    fn migration_2_keeps_every_old_row() {
+        let dir = TempDir::new();
+        let db = dir.db();
+        let before: Vec<Vec<Vec<Value>>> = {
+            let s = Store::open_with(&db, v1(), NOW_MS, rebuild_all).unwrap();
+            fill_v1(&s);
+            V1_TABLES.iter().map(|t| rows_of(s.conn(), t)).collect()
+        };
+        assert!(before.iter().all(|rows| !rows.is_empty()), "precondition");
+
+        let s = Store::open(&db).unwrap();
+
+        assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
+        let after: Vec<Vec<Vec<Value>>> = V1_TABLES.iter().map(|t| rows_of(s.conn(), t)).collect();
+        for ((table, old), new) in V1_TABLES.iter().zip(&before).zip(&after) {
+            if *table == "schema_migrations" {
+                assert_eq!(&new[..1], &old[..], "{table}: the first record");
+                assert_eq!(new.len(), 2, "{table}: the record of migration 2");
+            } else {
+                assert_eq!(new, old, "{table}");
+            }
+        }
+    }
+
+    #[test]
+    fn migration_2_is_additive_and_compatible() {
+        assert_eq!(MIGRATIONS.len(), 2);
+        let second = &MIGRATIONS[1];
+        assert_eq!((second.version, second.name), (2, "corrections"));
+        assert!(!second.incompatible);
+        for word in ["ALTER", "DROP", "RENAME"] {
+            assert!(
+                !second.sql.to_uppercase().contains(word),
+                "migration 2 holds {word}"
+            );
+        }
+
+        let dir = TempDir::new();
+        let old_db = dir.path().join("old.db");
+        let new_db = dir.path().join("new.db");
+        let old = Store::open_with(&old_db, v1(), NOW_MS, rebuild_all).unwrap();
+        let new = Store::open(&new_db).unwrap();
+        // No table of migration 1 gained, lost or changed a column, and every
+        // object of migration 1 is unchanged.
+        for table in V1_TABLES {
+            let columns = |s: &Store| -> Vec<Vec<Value>> {
+                let mut stmt = s
+                    .conn()
+                    .prepare(&format!("PRAGMA table_info({table})"))
+                    .unwrap();
+                let rows = stmt
+                    .query_map([], |r| (0..6).map(|i| r.get::<_, Value>(i)).collect())
+                    .unwrap();
+                rows.collect::<Result<_, _>>().unwrap()
+            };
+            assert_eq!(columns(&new), columns(&old), "{table}");
+        }
+        let (old_objects, new_objects) = (schema_of(old.conn()), schema_of(new.conn()));
+        assert!(old_objects.iter().all(|o| new_objects.contains(o)));
+        let added: Vec<_> = new_objects
+            .iter()
+            .filter(|o| !old_objects.contains(o))
+            .collect();
+        assert!(
+            added
+                .iter()
+                .all(|o| o.contains("utterance_corrections") || o.contains("sqlite_sequence")),
+            "{added:?}"
+        );
+        assert!(!added.is_empty());
+    }
+
+    #[test]
+    fn version_1_build_opens_a_version_2_file() {
+        let dir = TempDir::new();
+        let db = dir.db();
+        {
+            let s = Store::open(&db).unwrap();
+            fill_v1(&s);
+            s.conn()
+                .execute(
+                    "INSERT INTO utterance_corrections (meeting_id, utterance_id, text, created_ms)
+                     VALUES ('m1', 'u1', 'fixed line', 10)",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(s.schema_version().unwrap(), 2, "precondition");
+        }
+
+        let s = Store::open_with(&db, v1(), NOW_MS, rebuild_all).unwrap();
+
+        assert_eq!(s.schema_version().unwrap(), 2);
+        assert_eq!(records(s.conn()).len(), 2);
+        assert_eq!(count(s.conn(), "utterance_corrections"), 1);
+        s.insert_meeting("m_new", "written by the older build", 2)
+            .unwrap();
+        assert_eq!(count(s.conn(), "meetings"), 2);
+    }
+
     #[test]
     fn opens_at_the_same_moment_all_succeed() {
         const OPENS: usize = 4;
@@ -767,7 +970,11 @@ mod tests {
                     assert!(result.is_ok(), "round {round}: {:?}", result.err());
                 }
             });
-            assert_eq!(records(&plain(&db)).len(), 1, "round {round}");
+            assert_eq!(
+                records(&plain(&db)).len(),
+                MIGRATIONS.len(),
+                "round {round}"
+            );
         }
     }
 }

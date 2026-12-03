@@ -148,7 +148,7 @@ mod tests {
             assert_eq!((first.code, log.as_str()), (None, ""));
             assert!(database_under(&home).is_file());
             let store = first.store.unwrap().into_inner().unwrap();
-            assert_eq!(store.schema_version().unwrap(), 1);
+            assert_eq!(store.schema_version().unwrap(), store::SCHEMA_VERSION);
             store.insert_meeting("m1", "kept", 7).unwrap();
         }
 
@@ -175,8 +175,8 @@ mod tests {
                     changed_database(
                         path,
                         "INSERT INTO schema_migrations (version, name, applied_ms, incompatible)
-                         VALUES (2, 'later', 0, 1);
-                         PRAGMA user_version = 2;",
+                         VALUES (3, 'later', 0, 1);
+                         PRAGMA user_version = 3;",
                     );
                 },
                 "E_STORE_INCOMPATIBLE",

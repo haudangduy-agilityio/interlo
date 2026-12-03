@@ -68,26 +68,90 @@ describe("tokens only (AC-03)", () => {
   });
 });
 
+interface CssRule {
+  selector: string;
+  declarations: string[];
+}
+
+/** The selector of a block that opens inside `parent`. An at-rule block keeps the parent selector. */
+function nestedSelector(parent: string, prelude: string): string {
+  if (prelude.startsWith("@")) return parent;
+  if (parent === "") return prelude;
+  return prelude.includes("&") ? prelude.split("&").join(parent) : `${parent} ${prelude}`;
+}
+
+function readBlock(text: string, selector: string): CssRule[] {
+  const own: CssRule = { selector, declarations: [] };
+  const nested: CssRule[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === ";") {
+      own.declarations.push(text.slice(start, i));
+      start = i + 1;
+    } else if (text[i] === "{") {
+      let depth = 1;
+      let end = i + 1;
+      for (; end < text.length && depth > 0; end++) {
+        depth += text[end] === "{" ? 1 : text[end] === "}" ? -1 : 0;
+      }
+      const prelude = text.slice(start, i).trim();
+      nested.push(...readBlock(text.slice(i + 1, end - 1), nestedSelector(selector, prelude)));
+      i = end - 1;
+      start = end;
+    }
+  }
+  own.declarations.push(text.slice(start));
+  own.declarations = own.declarations.map((d) => d.trim().replace(/\s+/g, " ")).filter(Boolean);
+  return own.declarations.length > 0 ? [own, ...nested] : nested;
+}
+
+/** Every rule with its declarations; a nested rule carries its parent selectors. */
+function rulesOf(css: string): CssRule[] {
+  return readBlock(css.replace(/\/\*[\s\S]*?\*\//g, ""), "");
+}
+
+// The two-column check reads a `grid`, `grid-template` or `grid-template-columns` declaration in
+// a rule whose whole selector holds `.caption`, `.caption--x` or `.captions`, nested rules and
+// media queries included. It does not see `display: flex`, `grid-auto-flow: column`,
+// `grid-template-areas`, or a rule that reaches the caption box without `.caption` or `.captions`
+// in its selector (a rule on `li`, or on a parent class that holds the caption). The reader does
+// not track strings: a `{`, `}` or `;` inside a quoted value or `url()` ends its block or
+// declaration early.
+function captionColumns(css: string): string[] {
+  return rulesOf(css)
+    .filter(({ selector }) => /\.captions?(?:--[\w-]+)?(?![\w-])/.test(selector))
+    .flatMap(({ declarations }) => declarations)
+    .filter((declaration) => /^grid(?:-template(?:-columns)?)?\s*:/.test(declaration));
+}
+
 describe("caption layout (SL-02)", () => {
+  it("caption_columns_are_found_through_every_selector_form", () => {
+    const two = "grid-template-columns: 1fr 1fr";
+    const forms = [
+      `.captions > li { ${two}; }`,
+      `.caption:has(> .caption__tgt) { ${two}; }`,
+      `.caption { @media (min-width: 600px) { ${two}; } }`,
+      `.caption { ${two}; }`,
+      `.caption--partial { ${two}; }`,
+      `@media (max-width: 760px) { .caption { ${two}; } }`,
+      // A descendant of the caption counts too: the check errs toward failing.
+      `.caption--partial .caption__src { ${two}; }`,
+    ];
+    for (const css of forms) expect(captionColumns(css), css).toEqual([two]);
+    // Other elements and other class names that only start like the caption.
+    const others = [".caption__src", ".caption__tgt", ".captions-log"];
+    for (const selector of others) {
+      expect(captionColumns(`${selector} { ${two}; }`), selector).toEqual([]);
+    }
+    expect(captionColumns(others.map((s) => `${s} { ${two}; }`).join("\n"))).toEqual([]);
+  });
+
   it("caption_is_one_column_source_first", () => {
     const css = readFileSync(`${SRC}styles.css`, "utf8");
     // The base rule sets the one column itself.
     expect(css.match(/\.caption\s*\{([^}]*)\}/)?.[1]).toMatch(/grid-template-columns:\s*1fr\s*;/);
     // Every rule that styles the caption box, the ones inside a media query included.
-    const columns = [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)]
-      .filter(([, selectors]) =>
-        selectors.split(",").some((selector) => {
-          const subject =
-            selector
-              .trim()
-              .split(/[\s>+~]+/)
-              .at(-1) ?? "";
-          return /\.caption(?:--[\w-]+)?(?![\w-])/.test(subject);
-        }),
-      )
-      .flatMap(([, , body]) => body.split(";"))
-      .map((declaration) => declaration.trim())
-      .filter((declaration) => /^grid(?:-template(?:-columns)?)?\s*:/.test(declaration));
+    const columns = captionColumns(css);
     expect(columns).not.toEqual([]);
     expect(columns.filter((declaration) => declaration !== "grid-template-columns: 1fr")).toEqual(
       [],

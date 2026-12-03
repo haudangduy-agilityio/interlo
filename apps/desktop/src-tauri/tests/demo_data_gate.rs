@@ -275,6 +275,10 @@ mod default_start {
             self.0.answer(&mut Devices, meeting_running)
         }
 
+        fn probe_idle(&self, _limit: std::time::Duration) -> bool {
+            true
+        }
+
         fn engines(&self, _folder: &Path) -> Result<LoadedEngines, EngineError> {
             panic!("a default build loads nothing")
         }

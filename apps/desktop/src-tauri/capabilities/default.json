@@ -17,6 +17,8 @@
     "allow-get-settings",
     "allow-set-setting",
     "allow-list-notes",
-    "allow-add-note"
+    "allow-add-note",
+    "allow-correct-line",
+    "allow-revert-line-correction"
   ]
 }

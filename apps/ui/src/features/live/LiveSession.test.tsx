@@ -178,7 +178,7 @@ describe("Live screen around a session", () => {
     const app = renderApp(ready());
     const { held, stops } = holdStarts(app);
     await startOnLive(app);
-    await app.user.click(screen.getByRole("button", { name: "Today" }));
+    await app.user.click(screen.getByRole("button", { name: "Home" }));
     await app.user.click(await main().findByRole("button", { name: "Start meeting" }));
 
     expect(await main().findByText(STARTING)).toBeTruthy();

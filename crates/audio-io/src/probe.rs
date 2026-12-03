@@ -23,7 +23,7 @@ use crate::setup_report::{
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Absolute path, so a planted program earlier in `PATH` is never started.
 const SW_VERS_PATH: &str = "/usr/bin/sw_vers";
@@ -252,6 +252,24 @@ impl ProbeGate {
     #[cfg(test)]
     pub(crate) fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
+    }
+
+    /// Wait until no probe worker is alive, for at most `limit`: true when the
+    /// gate is clear, also when the worker ends exactly at the limit. The wait
+    /// is a poll of one atomic with short sleeps, on the calling thread; no
+    /// audio callback is involved.
+    pub fn wait_idle(&self, limit: Duration) -> bool {
+        let started = Instant::now();
+        loop {
+            if !self.busy.load(Ordering::SeqCst) {
+                return true;
+            }
+            let left = limit.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(POLL_MS).min(left));
+        }
     }
 
     fn try_acquire(&self) -> Option<GateGuard> {
@@ -507,7 +525,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::sync::Mutex;
-    use std::time::Instant;
 
     // ---- a clock that delivers scripted blocks while time passes ----
 
@@ -960,6 +977,68 @@ mod tests {
         assert_eq!(opens.load(Ordering::SeqCst), 1);
         first.release.send(()).unwrap();
         wait_until("the gate is clear", || !gate.is_busy());
+    }
+
+    // ---- M1-13 AC-09 and AC-10: waiting for a worker that is still alive ----
+
+    /// Holds the gate on a thread of its own until the test lets go.
+    fn hold_gate(gate: &ProbeGate, hold_ms: u64) -> std::thread::JoinHandle<()> {
+        let guard = gate.try_acquire().expect("the gate is free");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(hold_ms));
+            drop(guard);
+        })
+    }
+
+    #[test]
+    fn an_idle_gate_is_idle_at_once() {
+        let started = Instant::now();
+        assert!(ProbeGate::new().wait_idle(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(ProbeGate::new().wait_idle(Duration::MAX), "no overflow");
+    }
+
+    #[test]
+    fn a_worker_that_ends_inside_the_limit_is_waited_for() {
+        let gate = ProbeGate::new();
+        let worker = hold_gate(&gate, 150);
+        let started = Instant::now();
+        assert!(gate.wait_idle(Duration::from_secs(5)));
+        let waited = started.elapsed();
+        assert!(!gate.is_busy(), "idle means the worker ended");
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        assert!(waited < Duration::from_secs(2), "{waited:?}");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_worker_that_outlives_the_limit_is_not_waited_for_longer() {
+        let gate = ProbeGate::new();
+        let worker = hold_gate(&gate, 1_500);
+        let started = Instant::now();
+        assert!(!gate.wait_idle(Duration::from_millis(200)));
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
+        assert!(waited < Duration::from_millis(1_000), "{waited:?}");
+        assert!(gate.is_busy(), "the worker is still there");
+        worker.join().unwrap();
+        assert!(
+            gate.wait_idle(Duration::ZERO),
+            "a zero limit still looks once"
+        );
+    }
+
+    #[test]
+    fn a_panicking_worker_clears_the_gate_for_the_waiter() {
+        let gate = ProbeGate::new();
+        let guard = gate.try_acquire().unwrap();
+        let worker = std::thread::spawn(move || {
+            let _guard = guard;
+            std::thread::sleep(Duration::from_millis(50));
+            panic!("the worker failed on purpose");
+        });
+        assert!(gate.wait_idle(Duration::from_secs(5)));
+        assert!(worker.join().is_err());
     }
 
     // ---- AC-03 ----

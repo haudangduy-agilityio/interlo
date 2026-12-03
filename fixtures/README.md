@@ -18,12 +18,15 @@ Every file under `fixtures/` has one row, and `node scripts/fixtures.mjs check` 
 | `audio/system_profiler_audio.json` | text | not needed: no recorded voice | none |
 | `ipc/README.md` | text | not needed: no recorded voice | none |
 | `ipc/app_settings.json` | text | not needed: no recorded voice | none |
+| `ipc/corrected_line.json` | text | not needed: no recorded voice | none |
 | `ipc/args/add_note.json` | text | not needed: no recorded voice | none |
 | `ipc/args/cancel_model_download.json` | text | not needed: no recorded voice | none |
+| `ipc/args/correct_line.json` | text | not needed: no recorded voice | none |
 | `ipc/args/download_model.json` | text | not needed: no recorded voice | none |
 | `ipc/args/set_mute.json` | text | not needed: no recorded voice | none |
 | `ipc/args/set_setting.json` | text | not needed: no recorded voice | none |
 | `ipc/args/start_meeting.json` | text | not needed: no recorded voice | none |
+| `ipc/args/revert_line_correction.json` | text | not needed: no recorded voice | none |
 | `ipc/events/banner.json` | text | not needed: no recorded voice | none |
 | `ipc/events/caption.json` | text | not needed: no recorded voice | none |
 | `ipc/events/latency.json` | text | not needed: no recorded voice | none |

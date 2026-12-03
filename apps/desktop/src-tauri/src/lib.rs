@@ -78,6 +78,8 @@ pub fn run() {
             commands::settings::set_setting,
             commands::notes::list_notes,
             commands::notes::add_note,
+            commands::corrections::correct_line,
+            commands::corrections::revert_line_correction,
         ])
         .run(tauri::generate_context!())
         .expect("error while running the Interlo desktop shell");

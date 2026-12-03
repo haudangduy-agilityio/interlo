@@ -246,7 +246,20 @@ fn start_refusals_run_in_the_fixed_order() {
     thread::scope(|scope| {
         let held = scope.spawn(|| rig.start());
         rig.fake.load_gate.wait_for_arrival(1);
-        deny();
+        // A granted microphone is remembered, so the setup fails on a device.
+        rig.fake.devices.lock().unwrap().clear();
+        // The mode comes before the session that exists.
+        assert_eq!(code("loud", false).0, ErrorCode::InvalidInput);
+        for mode in ["off", "listen"] {
+            assert_eq!(
+                code(mode, false),
+                (
+                    ErrorCode::NotImplemented,
+                    "This mode is not available yet.".to_string()
+                ),
+                "{mode}"
+            );
+        }
         assert_eq!(
             code("speak", false),
             (
@@ -287,8 +300,8 @@ fn start_checks_the_permission_while_starting() {
         held.join().unwrap().unwrap();
     });
     rig.session.check_setup();
-    // The start, a check while it starts, a check while it runs.
-    assert_eq!(*rig.fake.asked.lock().unwrap(), [false, false, true]);
+    // The start's own check, a check while it starts, a check while it runs.
+    assert_eq!(*rig.fake.asked.lock().unwrap(), [false, true, true]);
     assert_eq!(rig.fake.probes.load(Ordering::SeqCst), 1);
 
     // An answer that skipped the microphone is not the answer of this start.
@@ -296,6 +309,160 @@ fn start_checks_the_permission_while_starting() {
     rig.fake.waits.store(1, Ordering::SeqCst);
     rig.start().unwrap();
     assert_eq!(rig.fake.asked.lock().unwrap().len(), 2);
+}
+
+/// The limit of the wait for a probe worker (AC-10).
+const PROBE_WAIT: Duration = Duration::from_millis(2000);
+
+#[test]
+fn check_setup_opens_no_microphone_while_starting() {
+    let rig = Rig::new();
+    rig.fake.load_gate.hold();
+    thread::scope(|scope| {
+        let held = scope.spawn(|| rig.start());
+        rig.fake.load_gate.wait_for_arrival(1);
+        assert_eq!(rig.fake.probes.load(Ordering::SeqCst), 1, "the start's own");
+        let status = rig.session.check_setup();
+        // This app run already saw the permission granted: the row keeps it.
+        assert_eq!(status.items[0].state, Ready);
+        assert_eq!(
+            rig.fake.probes.load(Ordering::SeqCst),
+            1,
+            "a check that finds the session starting opens no microphone"
+        );
+        assert_eq!(*rig.fake.asked.lock().unwrap(), [false, true]);
+        rig.fake.load_gate.release();
+        held.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn start_joins_a_live_check() {
+    let rig = Rig::new();
+    rig.fake.probe_gate.hold();
+    thread::scope(|scope| {
+        let check = scope.spawn(|| rig.session.check_setup());
+        rig.fake.probe_gate.wait_for_arrival(1);
+        let start = scope.spawn(|| rig.start());
+        until("the start asks for its check", || {
+            rig.fake.asked.lock().unwrap().len() == 2
+        });
+        settle();
+        assert_eq!(rig.fake.probes.load(Ordering::SeqCst), 1);
+        assert!(
+            rig.fake.loads.lock().unwrap().is_empty(),
+            "the start waits for the live run"
+        );
+        rig.fake.probe_gate.release();
+        check.join().unwrap();
+        start.join().unwrap().unwrap();
+    });
+    assert_eq!(
+        rig.fake.probes.load(Ordering::SeqCst),
+        1,
+        "one probe serves both"
+    );
+    assert_eq!(rig.fake.opened.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn start_waits_for_an_abandoned_probe_worker() {
+    let rig = Rig::new();
+    rig.fake.worker_gate.hold();
+    thread::scope(|scope| {
+        let start = scope.spawn(|| rig.start());
+        rig.fake.worker_gate.wait_for_arrival(1);
+        settle();
+        assert_eq!(rig.fake.journal.all().last().unwrap(), "load end");
+        assert!(rig.fake.opened.lock().unwrap().is_empty());
+        assert_eq!(rig.events.statuses(), [Starting]);
+        rig.fake.worker_gate.release();
+        start.join().unwrap().unwrap();
+    });
+    assert_eq!(rig.fake.opened.lock().unwrap().len(), 1);
+    assert_eq!(rig.events.statuses(), [Starting, Running]);
+}
+
+#[test]
+fn start_fails_when_the_probe_worker_does_not_end() {
+    let rig = Rig::new();
+    rig.fake.worker_stuck.store(true, Ordering::SeqCst);
+    assert_eq!(refusal(rig.start()), failed(MIC_FAILED));
+    assert_eq!(*rig.fake.idle_limits.lock().unwrap(), [PROBE_WAIT]);
+    assert_eq!(rig.events.statuses(), [Starting, Idle]);
+    assert!(rig.fake.opened.lock().unwrap().is_empty());
+    assert!(rig.fake.asked_headphones.lock().unwrap().is_empty());
+    assert!(!active(&rig));
+
+    // The next start finds the worker gone.
+    rig.fake.worker_stuck.store(false, Ordering::SeqCst);
+    rig.start().unwrap();
+    assert_eq!(rig.fake.opened.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn stop_during_the_probe_wait() {
+    let rig = Rig::new();
+    rig.fake.worker_gate.hold();
+    thread::scope(|scope| {
+        let start = scope.spawn(|| rig.start());
+        rig.fake.worker_gate.wait_for_arrival(1);
+        // Returns while the start still waits for the worker.
+        assert_eq!(rig.stop().unwrap().meeting_id, "m1");
+        assert_eq!(rig.events.statuses(), [Starting, Idle]);
+        rig.fake.worker_gate.release();
+        assert_eq!(
+            refusal(start.join().unwrap()),
+            (ErrorCode::NoMeeting, "No meeting is running.".to_string())
+        );
+    });
+    assert_eq!(rig.events.statuses(), [Starting, Idle], "nothing follows");
+    assert!(rig.fake.opened.lock().unwrap().is_empty());
+    assert!(!active(&rig));
+}
+
+#[test]
+fn later_phase_modes_are_refused_on_the_real_session() {
+    for mode in ["off", "listen"] {
+        let rig = Rig::new();
+        assert_eq!(
+            refusal(rig.start_with(&start_args(mode, true))),
+            (
+                ErrorCode::NotImplemented,
+                "This mode is not available yet.".to_string()
+            ),
+            "{mode}"
+        );
+        assert!(rig.events.all().is_empty(), "{mode}");
+        assert!(rig.fake.asked.lock().unwrap().is_empty(), "{mode}");
+        assert!(rig.fake.opened.lock().unwrap().is_empty(), "{mode}");
+        assert!(rig.fake.idle_limits.lock().unwrap().is_empty(), "{mode}");
+        assert!(!active(&rig), "{mode}");
+    }
+}
+
+/// Each command of the ticket that a session answers, once. `list_meetings`
+/// stands on a function that a test build replaces by a sample, so its answer
+/// is pinned by `reads_that_stood_on_sample_data_are_not_implemented` in
+/// `tests/demo_data_gate.rs`.
+#[test]
+fn every_command_answers_once() {
+    let rig = Rig::new();
+    let mute = || {
+        let args = SetMuteArgs {
+            direction: Direction::Out,
+            muted: true,
+        };
+        rig.session.mute(&args).unwrap_err()
+    };
+    assert_eq!(rig.session.check_setup().items.len(), 8);
+    assert_eq!(mute().code, ErrorCode::NoMeeting);
+    let started = rig.start().unwrap();
+    assert_eq!(started.meeting_id, "m1");
+    let error = mute();
+    assert_eq!(error.code, ErrorCode::NotImplemented);
+    assert_eq!(error.message, "Muting is not available yet.");
+    assert_eq!(rig.stop().unwrap().meeting_id, started.meeting_id);
 }
 
 #[test]
