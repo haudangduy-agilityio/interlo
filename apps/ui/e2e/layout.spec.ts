@@ -170,11 +170,15 @@ const rowWidths = (page: import("@playwright/test").Page, title: string) =>
     .locator("li.step", { has: page.getByText(title, { exact: true }) })
     .evaluate((li) => {
       const width = (selector: string) => li.querySelector(selector)!.getBoundingClientRect().width;
+      const bar = li.querySelector(":scope > .download");
+      const pad = getComputedStyle(li);
       return {
         text: width(".step__body"),
         right: width(".step__act"),
         chip: width(".step__act .chip"),
-        barUnderRow: li.querySelector(":scope > .download") !== null,
+        barUnderRow: bar !== null,
+        bar: bar?.getBoundingClientRect().width ?? 0,
+        inner: li.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight),
       };
     });
 
@@ -189,6 +193,8 @@ for (const width of [1100, 981, 900]) {
     const ready = await rowWidths(page, "Speech recognition");
     const installing = await rowWidths(page, "Translation");
     expect(installing.barUnderRow).toBe(true);
+    // The progress block spans the row, not one column of it.
+    expect(Math.abs(installing.inner - installing.bar)).toBeLessThanOrEqual(1);
     expect(Math.abs(ready.right - ready.chip)).toBeLessThanOrEqual(1);
     const narrower = ready.text - installing.text;
     expect(Math.abs(narrower - (installing.chip - ready.chip))).toBeLessThanOrEqual(1);

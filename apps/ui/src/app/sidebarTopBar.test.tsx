@@ -130,6 +130,8 @@ describe("Setup badge and Local-only card (AC-13, AC-14)", () => {
     const card = sidebar().querySelector(".localcard") as HTMLElement;
     expect(await within(card).findByText("Meeting running")).toBeTruthy();
     expect(card.querySelector(".dot--live")).toBeTruthy();
+    // TASK-280: the wireframe running sub-line.
+    expect(within(card).getByText("Audio stays on this Mac. Network blocked.")).toBeTruthy();
   });
 });
 

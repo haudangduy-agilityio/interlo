@@ -333,7 +333,7 @@ export const en = {
   "shell.localChecking": "Checking setup",
   "shell.localUnknown": "Could not check setup",
   "shell.meetingRunning": "Meeting running",
-  "shell.meetingRunningNote": "Audio stays on this Mac.",
+  "shell.meetingRunningNote": "Audio stays on this Mac. Network blocked.",
   "shell.memory": "Memory",
   "shell.modelsRam": "Models RAM",
   "shell.setupBadge": "Setup items missing: {count}",

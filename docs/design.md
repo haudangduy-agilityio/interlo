@@ -216,9 +216,10 @@ What is still open:
 |---|---|---|
 | Layout of Live, Meetings and detail, Workspace, settings sheet and dialogs (Setup and the shell are done, TASK-272) | the old single-column layout, restyled with the tokens | the wireframe layout (tickets M1-51a to M1-51e) |
 | `Toggle`, `Field` | not built | the wireframe components (X-50) |
-| Setup: "Play test phrase" | a disabled "Not available yet" button; no playback (owner decision D1 of TASK-280) | plays a test phrase through the headphones once the English voice is ready (ticket to be created) |
+| Setup: "Play test phrase" | a disabled "Not available yet" button; no playback (owner decision D1 of TASK-280) | plays a test phrase through the headphones once the English voice is ready (#289) |
 | Setup: Models RAM | the caption has no number | the memory the models need (#279) |
 | Top bar: back chip | on the meeting detail page only (owner decision D4 of TASK-280) | the wireframe draws it on every page |
 | Top bar: Live chip clock | keeps counting while the meeting is paused (owner decision D2 of TASK-280) | the wireframe stops the clock while paused |
 | Sidebar: search button | disabled, "Not available yet" | the command bar, Cmd+K (#129) |
-| Sidebar: Workspace entry, app icon | a Workspace entry; the brand shows the app icon | the wireframe has no Workspace entry and draws a green square mark (ticket to be created) |
+| Sidebar: Workspace entry, app icon | a Workspace entry; the brand shows the app icon | the wireframe has no Workspace entry and draws a green square mark (#290) |
+| Sidebar: Meetings count at 0 | no chip when there is no saved meeting (owner-approved TASK-280 spec, AC-5) | the wireframe shows "0" |
