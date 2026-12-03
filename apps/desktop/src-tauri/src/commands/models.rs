@@ -848,6 +848,7 @@ mod tests {
         });
         gate.wait_until_entered();
         let args = crate::session::testing::start_args("speak", true);
+        let began = std::time::Instant::now();
         let started = tauri::async_runtime::block_on(meeting::start_meeting(
             handle.clone(),
             args.mode,
@@ -855,8 +856,13 @@ mod tests {
             args.checks,
         ));
         let result = result_rx.recv_timeout(std::time::Duration::from_secs(1));
+        let elapsed = began.elapsed();
         gate.release();
         worker.join().unwrap();
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "stop was slow"
+        );
         started.expect("start_meeting starts the fake session");
         let error = result.expect("transfer stopped promptly").unwrap_err();
         assert_eq!(error.code, ErrorCode::MeetingRunning);

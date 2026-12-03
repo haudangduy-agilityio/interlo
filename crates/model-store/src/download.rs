@@ -1882,6 +1882,7 @@ mod tests {
             b"abc"
         );
         assert!(!temp.path().join("weights.bin.part").exists());
+        assert!(!temp.path().join("weights.bin").exists());
         assert!(!temp.path().join(".receipt.json").exists());
     }
 
