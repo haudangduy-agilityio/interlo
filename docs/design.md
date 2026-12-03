@@ -31,8 +31,17 @@ These are to be recorded in the Decision Log (the owner or the planning session 
 3. **Cards carry the soft `shadow`**, as the wireframe draws them. Floating surfaces use their own
    shadow tokens. UI Foundations says shadow is only for floating surfaces; the wireframe wins.
 
-Still open: the app icon is a navy gradient and the UI accent is green. The desktop demo shows the
-icon in the sidebar at 26 px. Do not recolour the icon until the owner decides.
+## Decided by the owner on 2026-12-03 (#290)
+
+These are to be recorded in the Decision Log (the owner or the planning session does that).
+
+1. **The sidebar brand is the real app icon** (navy gradient) at 26 px, then the name, in light
+   and dark. The UI accent stays green; the icon is not recoloured and the wireframe's green "M"
+   square is not used.
+2. **If the icon edge reads poorly on the dark sidebar**, that is a separate ticket, not a change
+   to the icon here.
+3. **The sidebar keeps its Workspace entry**, fourth, between Meetings and Setup, labelled
+   "Workspace", although the wireframe draws no such entry.
 
 ## Rules
 
@@ -221,5 +230,7 @@ What is still open:
 | Top bar: back chip | on the meeting detail page only (owner decision D4 of TASK-280) | the wireframe draws it on every page |
 | Top bar: Live chip clock | keeps counting while the meeting is paused (owner decision D2 of TASK-280) | the wireframe stops the clock while paused |
 | Sidebar: search button | disabled, "Not available yet" | the command bar, Cmd+K (#129) |
-| Sidebar: Workspace entry, app icon | a Workspace entry; the brand shows the app icon | the wireframe has no Workspace entry and draws a green square mark (#290) |
 | Sidebar: Meetings count at 0 | no chip when there is no saved meeting (owner-approved TASK-280 spec, AC-5) | the wireframe shows "0" |
+
+The sidebar Workspace entry and the app icon are no longer differences: see "Decided by the owner
+on 2026-12-03".
