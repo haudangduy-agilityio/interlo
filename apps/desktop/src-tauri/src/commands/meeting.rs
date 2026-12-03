@@ -150,25 +150,25 @@ pub fn start_on_detected_facts(
 
 /// True while a meeting runs or starts.
 #[cfg(not(feature = "demo-data"))]
-pub(crate) fn meeting_running(app: &AppHandle) -> bool {
+pub(crate) fn meeting_running<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
     app.state::<Session>().is_active()
 }
 
 /// See the variant above: the sample flow of a `demo-data` build.
 #[cfg(feature = "demo-data")]
-pub(crate) fn meeting_running(app: &AppHandle) -> bool {
+pub(crate) fn meeting_running<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
     app.state::<MeetingState>().is_running()
 }
 
 /// The privacy policy as it is now.
 #[cfg(not(feature = "demo-data"))]
-pub(crate) fn policy(app: &AppHandle) -> PrivacyPolicy {
+pub(crate) fn policy<R: tauri::Runtime>(app: &AppHandle<R>) -> PrivacyPolicy {
     app.state::<Session>().privacy_policy()
 }
 
 /// A `demo-data` build has no session, so only the download hosts apply.
 #[cfg(feature = "demo-data")]
-pub(crate) fn policy(_app: &AppHandle) -> PrivacyPolicy {
+pub(crate) fn policy<R: tauri::Runtime>(_app: &AppHandle<R>) -> PrivacyPolicy {
     download_policy()
 }
 
@@ -176,8 +176,8 @@ pub(crate) fn policy(_app: &AppHandle) -> PrivacyPolicy {
 /// holds nothing that `stop_meeting` needs.
 #[cfg(not(feature = "demo-data"))]
 #[tauri::command]
-pub async fn start_meeting(
-    app: AppHandle,
+pub async fn start_meeting<R: tauri::Runtime>(
+    app: AppHandle<R>,
     mode: String,
     meeting_app_id: String,
     checks: StartChecks,

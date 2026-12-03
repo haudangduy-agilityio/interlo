@@ -37,6 +37,7 @@ Every file under `fixtures/` has one row, and `node scripts/fixtures.mjs check` 
 | `ipc/ipc_error_invalid_input.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_licence_not_accepted.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_meeting_running.json` | text | not needed: no recorded voice | none |
+| `ipc/ipc_error_model_error.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_no_meeting.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_not_implemented.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_setup_incomplete.json` | text | not needed: no recorded voice | none |

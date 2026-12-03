@@ -3,7 +3,7 @@
 ```text
 Cargo.toml                 Rust workspace; every crate below is a member
 crates/
-  meeting-core/            protocol, session states, coordinator, policy gate, start-check input rules
+  meeting-core/            protocol, session states, coordinator, policy gate, egress guard and only HTTP client, start-check input rules
   audio-io/                devices, device list, setup report, readiness probe, capture plan, topology planner, microphone capture, callback guards, output, headphone output, ring buffer, resampler
     src/output.rs            output traits (`AudioOutput`, `ListeningOutput`), listening-device rule, default-headphones rule
     src/headphone_output.rs  headphone output (`HeadphoneOutput`): one device opened by name, backend trait, system backend
@@ -35,7 +35,7 @@ crates/
     src/journal.rs           append-only event journal
     src/files.rs             link resolution, file modes, the refused empty-file state, log truncation
   summary-jobs/            job queue, citation check, question answerer
-  model-store/             compiled-in model table (manifest.rs), size and checksum checks, download gate, one-download-per-pack registry
+  model-store/             compiled-in model table (manifest.rs), pack downloads with redirect rules, size and checksum checks, partial-file cleanup and receipts, one-download-per-pack registry
   settings/                settings values, apply timing, hotkeys
   diagnostics/             log events, redaction
   workspace-notes/         notes, tasks, export, auto-delete (E1)

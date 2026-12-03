@@ -115,6 +115,7 @@ export const IPC_ERROR_CODES = [
   "MEETING_RUNNING",
   "NO_MEETING",
   "INVALID_INPUT",
+  "MODEL_ERROR",
   "START_FAILED",
 ] as const;
 export type IpcErrorCode = (typeof IPC_ERROR_CODES)[number];
