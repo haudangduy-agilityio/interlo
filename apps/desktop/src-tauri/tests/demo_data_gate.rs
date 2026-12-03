@@ -217,6 +217,7 @@ mod default_start {
         ListeningOutput, MicConfig, MicPermission, ProbeEnv, Transport,
     };
     use engine_host::live_chain::MonotonicClock;
+    use engine_host::traits::Synthesizer;
     use engine_host::EngineError;
     use interlo_desktop::commands::setup::{SetupAnswer, SetupCheck};
     use interlo_desktop::events::{
@@ -281,6 +282,14 @@ mod default_start {
 
         fn engines(&self, _folder: &Path) -> Result<LoadedEngines, EngineError> {
             panic!("a default build loads nothing")
+        }
+
+        fn voice(&self, _folder: &Path) -> Result<Box<dyn Synthesizer>, EngineError> {
+            panic!("a default build loads nothing")
+        }
+
+        fn output_devices(&self) -> Result<Vec<DeviceInfo>, DeviceListError> {
+            panic!("a default build reads no device list here")
         }
 
         fn open_microphone(&self, _config: MicConfig) -> Result<Microphone, OpenFailed> {

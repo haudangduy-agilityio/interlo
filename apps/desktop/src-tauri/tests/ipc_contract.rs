@@ -25,7 +25,7 @@ use interlo_desktop::ipc::{
     AddNoteArgs, AppSettings, CancelModelDownloadArgs, CorrectLineArgs, CorrectedLine,
     DownloadModelArgs, ErrorCode, IpcError, MeetingHandle, MeetingMode, MeetingSummary, ModelInfo,
     Note, RevertLineCorrectionArgs, SetMuteArgs, SetSettingArgs, SetupGroup, SetupStatus,
-    StartMeetingArgs,
+    StartMeetingArgs, TestPhrase,
 };
 use model_store::DownloadRegistry;
 use serde::de::DeserializeOwned;
@@ -170,6 +170,12 @@ fn start_meeting_result_round_trips() {
 }
 
 #[test]
+fn test_phrase_result_round_trips() {
+    let answer: TestPhrase = round_trip("test_phrase_result.json");
+    assert_eq!(answer.duration_ms, 4200);
+}
+
+#[test]
 fn caption_event_round_trips() {
     let event: CaptionEvent = round_trip("events/caption.json");
     assert!(event.is_final);
@@ -296,6 +302,7 @@ fn every_error_code_has_a_fixture() {
             "ipc_error_start_check_failed.json",
             ErrorCode::StartCheckFailed,
         ),
+        ("ipc_error_no_headphones.json", ErrorCode::StartCheckFailed),
     ];
     for (name, code) in cases {
         let err: IpcError = round_trip(name);

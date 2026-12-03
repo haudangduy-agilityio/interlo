@@ -22,6 +22,7 @@ import {
   type EventMap,
   type LatencyEvent,
   type MeetingIdResult,
+  type TestPhraseResult,
   type MeetingSummary,
   type ModelInfo,
   type ModelsProgressEvent,
@@ -147,6 +148,9 @@ const isCorrectedLine = (v: unknown): v is CorrectedLine =>
 const isMeetingIdResult = (v: unknown): v is MeetingIdResult =>
   isRecord(v) && isString(v.meetingId);
 
+const isTestPhraseResult = (v: unknown): v is TestPhraseResult =>
+  isRecord(v) && isNumber(v.durationMs);
+
 /** A command that returns nothing sends JSON null (or nothing, in the mock). */
 const isNothing = (v: unknown): v is undefined => v === undefined || v === null;
 
@@ -160,6 +164,7 @@ export const RESULT_GUARDS: {
   start_meeting: isMeetingIdResult,
   stop_meeting: isMeetingIdResult,
   set_mute: isNothing,
+  play_test_phrase: isTestPhraseResult,
   list_meetings: (v): v is MeetingSummary[] => isListOf(isMeetingSummary, v),
   get_settings: isAppSettings,
   set_setting: isNothing,

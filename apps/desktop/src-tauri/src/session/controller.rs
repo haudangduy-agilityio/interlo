@@ -31,7 +31,7 @@ use crate::events::{
 };
 use crate::ipc::{
     ErrorCode, IpcError, IpcResult, MeetingHandle, MeetingMode, SetMuteArgs, SetupStatus,
-    StartMeetingArgs,
+    StartMeetingArgs, TestPhrase,
 };
 use crate::session::capture::{mic_config, Capture, Microphone};
 use crate::session::engines::EngineCache;
@@ -39,6 +39,7 @@ use crate::session::feed::{line_name, wire_ms, CaptionFeed, Ordered, SharedStore
 use crate::session::machine::Machine;
 use crate::session::model_check::ModelCheck;
 use crate::session::policy::{self, SharedPolicy};
+use crate::session::test_phrase::{self, EndWait, Parts, TestSlot};
 use crate::session::voice::{self, Lines, PlayerReport, Voice};
 
 const MIC_FAILED: &str = "The microphone could not be opened.";
@@ -98,6 +99,9 @@ struct Shared {
     /// The start requests whose command has not read its page: their number in
     /// the upper half, the page of the first of them in the lower half.
     waiting: AtomicU64,
+    /// The test phrase of the Setup screen. Taken only after the phase lock.
+    test: TestSlot,
+    end_wait: EndWait,
 }
 
 impl Shared {
@@ -525,8 +529,19 @@ impl Session {
                 phase: Mutex::default(),
                 page: AtomicU32::new(0),
                 waiting: AtomicU64::new(0),
+                test: TestSlot::default(),
+                end_wait: Arc::new(thread::sleep),
             }),
         }
+    }
+
+    /// A session whose test phrase ends when `end_wait` returns.
+    #[cfg(test)]
+    pub(crate) fn with_end_wait(mut self, end_wait: EndWait) -> Self {
+        Arc::get_mut(&mut self.shared)
+            .expect("a new session is not shared yet")
+            .end_wait = end_wait;
+        self
     }
 
     /// True from an accepted Start until the session ends.
@@ -665,6 +680,8 @@ impl Session {
         if !matches!(*phase, Phase::Idle) {
             return Err(IpcError::meeting_running());
         }
+        // The test output closes before this session opens the headphones.
+        self.shared.test.cut();
         *phase = Phase::Starting { id: id.clone() };
         policy::record(&self.shared.policy, SessionStatus::Preparing);
         drop(phase);
@@ -709,6 +726,27 @@ impl Session {
             chain.stop();
         }
         Ok(MeetingHandle { meeting_id })
+    }
+
+    /// Speak the test phrase on the default headphones. Returns once it sounds.
+    /// Refused while a session exists or another play runs.
+    pub fn play_test(&self) -> IpcResult<TestPhrase> {
+        let shared = &self.shared;
+        let claim = {
+            let phase = shared.phase();
+            if !matches!(*phase, Phase::Idle) {
+                return Err(test_phrase::meeting_running());
+            }
+            shared.test.claim(shared.clock.now_ms())?
+        };
+        let parts = Parts {
+            machine: shared.machine.as_ref(),
+            models: &shared.models,
+            policy: &shared.policy,
+            clock: &shared.clock,
+            end_wait: &shared.end_wait,
+        };
+        test_phrase::play(claim, &parts)
     }
 
     /// Muting has no audio path yet: a running meeting answers

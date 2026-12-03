@@ -22,6 +22,7 @@ import {
   type SetupStatus,
   type StartCheckId,
   type StartMeetingArgs,
+  type TestPhraseResult,
 } from "./types";
 
 /** In-memory shell for the browser and for tests. All data here is sample data. */
@@ -41,6 +42,8 @@ export interface MockOptions {
   settings?: AppSettings;
   /** A configured model transfer failure for IPC contract tests. */
   modelDownloadError?: IpcError;
+  /** How long the mock's test phrase sounds. Default 4200, the fixture's value. */
+  testPhraseMs?: number;
   /** Emit sample status, caption and model progress events. Default true. */
   autoEmit?: boolean;
 }
@@ -186,6 +189,7 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
   const autoEmit = options.autoEmit ?? true;
   const listeners = new Map<string, Set<(payload: unknown) => void>>();
   let runningMeetingId: string | null = null;
+  let testPhraseUntil = 0;
   let meetingCounter = meetings.length;
   let noteCounter = notes.length;
 
@@ -431,6 +435,24 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
     return Promise.resolve({ ...note });
   }
 
+  /** The shell's refusal order: meeting, a play in flight, the voice, the headphones. */
+  function playTestPhrase(): Promise<TestPhraseResult> {
+    if (runningMeetingId) return fail("MEETING_RUNNING", "A meeting is running.");
+    if (Date.now() < testPhraseUntil)
+      return fail("INVALID_INPUT", "The test phrase is already playing.");
+    if (modelItemState("enV") !== "ok")
+      return fail("MODEL_ERROR", "The English voice could not be loaded.");
+    if (deviceState("phones") !== "ok")
+      return fail(
+        "START_CHECK_FAILED",
+        "No headphones detected. Connect headphones, then press Re-check.",
+        ["headphones"],
+      );
+    const durationMs = options.testPhraseMs ?? 4200;
+    testPhraseUntil = Date.now() + durationMs;
+    return Promise.resolve({ durationMs });
+  }
+
   function handle(cmd: string, args: Record<string, unknown> | undefined): Promise<unknown> {
     switch (cmd) {
       case "check_setup":
@@ -447,6 +469,8 @@ export function createMockTransport(options: MockOptions = {}): MockTransport {
         return stopMeeting();
       case "set_mute":
         return setMute(args as SetMuteArgs | undefined);
+      case "play_test_phrase":
+        return playTestPhrase();
       case "list_meetings":
         return Promise.resolve(newestFirst(meetings, (m) => m.startedAtMs).map((m) => ({ ...m })));
       case "get_settings":

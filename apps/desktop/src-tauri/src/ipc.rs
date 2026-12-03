@@ -347,6 +347,13 @@ pub struct MeetingHandle {
     pub meeting_id: String,
 }
 
+/// The answer of `play_test_phrase`: how long the phrase sounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestPhrase {
+    pub duration_ms: u32,
+}
+
 // ---- history ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

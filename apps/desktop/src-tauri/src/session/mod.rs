@@ -13,6 +13,9 @@ pub mod model_check;
 #[cfg(test)]
 mod page_tests;
 pub mod policy;
+pub(crate) mod test_phrase;
+#[cfg(test)]
+mod test_phrase_tests;
 #[cfg(test)]
 pub(crate) mod testing;
 #[cfg(test)]

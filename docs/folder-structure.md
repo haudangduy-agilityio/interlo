@@ -49,14 +49,14 @@ crates/
     tests/delete_meeting.rs  deleting a meeting leaves none of its text in the database file or its log
 apps/
   desktop/src-tauri/       Tauri shell
-    src/commands/          one file per command group (history, meeting, models, notes, settings, setup, start checks)
+    src/commands/          one file per command group (history, meeting, models, notes, settings, setup, start checks, test phrase)
     src/clock.rs           time source for the shell
     src/data_store.rs      path of the database file and the open at start
     src/first_paint.rs     shows the hidden main window after a delay if the page did not (safety net)
     src/native_confirm.rs  native dialog that proves an owner click (ADR 0006)
     src/navigation.rs      webview navigation rules (only the app itself)
     src/models_dir.rs      developer-only model folder from the environment
-    src/session/           one session controller, capture, model check, engine loading, voice player thread and voice events, policy and test fakes
+    src/session/           one session controller, capture, model check, engine loading, voice player thread and voice events, test phrase, policy and test fakes
     tests/                 IPC contract, security config, demo-data gate, native confirm gate,
                            network boundary
     build.rs               registers the command list for the capability check

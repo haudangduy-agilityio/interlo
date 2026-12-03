@@ -79,6 +79,7 @@ pub fn run() {
                 commands::meeting::start_meeting,
                 commands::meeting::stop_meeting,
                 commands::meeting::set_mute,
+                commands::test_phrase::play_test_phrase,
                 commands::history::list_meetings,
                 commands::settings::get_settings,
                 commands::settings::set_setting,

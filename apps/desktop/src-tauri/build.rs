@@ -10,6 +10,7 @@ const COMMANDS: &[&str] = &[
     "start_meeting",
     "stop_meeting",
     "set_mute",
+    "play_test_phrase",
     "list_meetings",
     "get_settings",
     "set_setting",

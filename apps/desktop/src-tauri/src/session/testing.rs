@@ -279,6 +279,38 @@ impl Gate {
     }
 }
 
+/// The end timer of the test phrase. It records each wait and holds it until
+/// the test ends it.
+#[derive(Default)]
+pub struct EndTimer {
+    waits: Mutex<Vec<Duration>>,
+    ended: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl EndTimer {
+    /// The length of each wait, in order.
+    pub fn waits(&self) -> Vec<Duration> {
+        self.waits.lock().unwrap().clone()
+    }
+
+    /// Every wait returns, now and from now on.
+    pub fn end(&self) {
+        *self.ended.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+
+    /// A wait that the test never ends returns after a while, so no thread
+    /// outlives the test binary for long.
+    fn wait(&self, length: Duration) {
+        self.waits.lock().unwrap().push(length);
+        let ended = self.ended.lock().unwrap();
+        let _ = self
+            .changed
+            .wait_timeout_while(ended, Duration::from_secs(30), |ended| !*ended);
+    }
+}
+
 pub struct ReleaseOnDrop<'a>(pub &'a Gate);
 
 impl Drop for ReleaseOnDrop<'_> {
@@ -658,6 +690,8 @@ impl Headphones {
 struct FakeOutput {
     heard: Headphones,
     journal: Journal,
+    /// Held: closing the output does not end.
+    close_gate: Arc<Gate>,
 }
 
 impl AudioOutput for FakeOutput {
@@ -699,6 +733,7 @@ impl ListeningOutput for FakeOutput {
 
 impl Drop for FakeOutput {
     fn drop(&mut self) {
+        self.close_gate.pass();
         self.heard.heard().closed = true;
         self.journal.add("headphones closed");
     }
@@ -730,6 +765,12 @@ pub struct Fake {
     pub load_gate: Gate,
     /// The folder of each load.
     pub loads: Mutex<Vec<PathBuf>>,
+    /// The folder of each load of the voice alone.
+    pub voice_loads: Mutex<Vec<PathBuf>>,
+    /// The device list cannot be read.
+    pub devices_fail: AtomicBool,
+    /// How often the device list was read outside a setup check.
+    pub device_reads: AtomicUsize,
     pub engines: Arc<EngineControls>,
     pub translator: Arc<TranslatorControls>,
     pub voice: Arc<VoiceControls>,
@@ -753,6 +794,10 @@ pub struct Fake {
     /// The name of each headphone output that was asked for.
     pub asked_headphones: Mutex<Vec<String>>,
     pub outputs: Mutex<Vec<Headphones>>,
+    /// Held: a headphone output that is being closed stays open.
+    pub close_gate: Arc<Gate>,
+    /// The end of each test phrase.
+    pub end_timer: Arc<EndTimer>,
     pub journal: Journal,
 }
 
@@ -773,6 +818,9 @@ impl Fake {
             next_loads: Mutex::default(),
             load_gate: Gate::default(),
             loads: Mutex::default(),
+            voice_loads: Mutex::default(),
+            devices_fail: AtomicBool::new(false),
+            device_reads: AtomicUsize::new(0),
             engines: Arc::default(),
             translator: Arc::default(),
             voice: Arc::default(),
@@ -789,6 +837,8 @@ impl Fake {
             next_output_failed: AtomicBool::new(false),
             asked_headphones: Mutex::default(),
             outputs: Mutex::default(),
+            close_gate: Arc::default(),
+            end_timer: Arc::default(),
             journal,
         })
     }
@@ -894,6 +944,36 @@ impl Machine for FakeMac {
         }
     }
 
+    fn voice(&self, folder: &Path) -> Result<Box<dyn Synthesizer>, EngineError> {
+        let fake = &self.0;
+        fake.journal.add("voice load");
+        fake.voice_loads.lock().unwrap().push(folder.to_path_buf());
+        let plan = fake.next_loads.lock().unwrap().pop_front();
+        fake.load_gate.pass();
+        let provider = match plan {
+            Some(Load::Fail | Load::VoiceFails) => {
+                return Err(EngineError::Backend("cannot open the voice".into()))
+            }
+            Some(Load::Panic) => panic!("scripted loader panic"),
+            Some(Load::Remote | Load::RemoteSynthesizer) => Provider::remote("fake-synthesizer"),
+            _ => Provider::local("fake-synthesizer"),
+        };
+        Ok(Box::new(FakeSynthesizer {
+            provider,
+            controls: Arc::clone(&fake.voice),
+        }))
+    }
+
+    fn output_devices(&self) -> Result<Vec<DeviceInfo>, DeviceListError> {
+        let fake = &self.0;
+        fake.journal.add("read devices");
+        fake.device_reads.fetch_add(1, Ordering::SeqCst);
+        if fake.devices_fail.load(Ordering::SeqCst) {
+            return Err(DeviceListError::ToolFailed);
+        }
+        Ok(fake.devices.lock().unwrap().clone())
+    }
+
     fn open_microphone(&self, config: MicConfig) -> Result<Microphone, OpenFailed> {
         let fake = &self.0;
         fake.journal.add("open");
@@ -933,6 +1013,7 @@ impl Machine for FakeMac {
         Ok(Box::new(FakeOutput {
             heard: headphones,
             journal: fake.journal.clone(),
+            close_gate: Arc::clone(&fake.close_gate),
         }))
     }
 }
@@ -1177,6 +1258,7 @@ impl Rig {
         let journal = Journal::default();
         let fake = Fake::new(journal.clone());
         let machine = FakeMac(Arc::clone(&fake));
+        let timer = Arc::clone(&fake.end_timer);
         Self {
             folder,
             hashes,
@@ -1186,7 +1268,8 @@ impl Rig {
                 shared_policy(),
                 clock,
                 store.clone(),
-            ),
+            )
+            .with_end_wait(Arc::new(move |length| timer.wait(length))),
             store,
             events: Events::new(journal),
             fake,
