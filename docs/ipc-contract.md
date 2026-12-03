@@ -47,7 +47,7 @@ in the fixed order `"headphones"`, `"meetingMic"`, `"meetingApp"`, `"routing"`
 | list_models | none | `ModelInfo[]` | NOT_IMPLEMENTED (default build; the demo-data feature returns sample models). A pack with a running download shows `downloading` |
 | download_model | `{ id, licenceAccepted: boolean }` | nothing | INVALID_INPUT (unknown id; licence not accepted; `Already downloading.`), MEETING_RUNNING (`A meeting is running.`), MODEL_ERROR (`Download failed: <cause>.` for a D-1 cause); a cancel returns Ok |
 | cancel_model_download | `{ id }` | nothing | INVALID_INPUT (unknown id) |
-| start_meeting | `{ mode: "off" \| "listen" \| "speak" \| "both", meetingAppId: string, checks: { headphonesConfirmed: boolean, meetingMicConfirmed: boolean } }` | `{ meetingId }` | INVALID_INPUT (unknown mode), NOT_IMPLEMENTED (modes `off` and `listen`: `This mode is not available yet.`), MEETING_RUNNING, SETUP_INCOMPLETE, START_CHECK_FAILED (a meeting app id that is empty, longer than 64 characters or holds a control character fails the "meeting app chosen" check), START_FAILED, NO_MEETING (a stop came before the session ran) |
+| start_meeting | `{ mode: "off" \| "listen" \| "speak" \| "both", meetingAppId: string, checks: { headphonesConfirmed: boolean, meetingMicConfirmed: boolean } }` | `{ meetingId }` | INVALID_INPUT (unknown mode), NOT_IMPLEMENTED (modes `off` and `listen`: `This mode is not available yet.`), MEETING_RUNNING, SETUP_INCOMPLETE, START_CHECK_FAILED (a meeting app id that is empty, longer than 64 characters or holds a control character fails the "meeting app chosen" check), START_FAILED, NO_MEETING (a stop came before the session ran, or a new load of the main page replaced the page that asked) |
 | stop_meeting | none | `{ meetingId }` | NO_MEETING (no session). Ok also while a start is still pending |
 | set_mute | `{ direction: "out" \| "in", muted }` | nothing | NO_MEETING (no meeting runs, or one is still starting), NOT_IMPLEMENTED (a meeting runs: `Muting is not available yet.`; muting is not built, so it never answers Ok) |
 | list_meetings | none | `MeetingSummary[]`, newest first | NOT_IMPLEMENTED (default build) |
@@ -117,7 +117,9 @@ Behaviour rules:
 - `start_meeting`: `mode` is sent as a string. The shell parses it, so an
   unknown value (also `"Both"`, `""`) returns INVALID_INPUT with a message, never a
   transport error. Refusals run in this order: INVALID_INPUT (mode),
-  NOT_IMPLEMENTED (modes `off` and `listen`), MEETING_RUNNING (`A meeting is already
+  NOT_IMPLEMENTED (modes `off` and `listen`), NO_MEETING (`No meeting is running.`,
+  default build: the request counts as asking from a page that a new load of the main
+  page replaced, see the event rules), MEETING_RUNNING (`A meeting is already
   running.`: a session exists, also one that is starting), SETUP_INCOMPLETE,
   START_CHECK_FAILED. The first one that applies is returned; nothing starts and no
   event is sent. `meetingAppId` and both `checks` fields are required; an unknown key
@@ -261,7 +263,12 @@ Event rules:
 - When the main page starts loading, including on a reload, the shell stops an active
   session. An idle session is unchanged and emits no error or status event. The
   headphone output of a stopped session is closed before the shell has finished
-  handling the page load.
+  handling the page load. In a default build, a `start_meeting` that arrived before
+  that load and has not taken the session is refused when it runs, and it sends
+  nothing: NO_MEETING, unless a mode refusal comes first. From the first start
+  request that waits for its command to read the page until none waits, every
+  request counts as asking from the page of that first one. So after a stalled old
+  start, a start of the new page can be refused with NO_MEETING.
 - `meeting://status`: `starting` when a start has passed its refusals, `running` when
   the session runs, `idle` after a stop, after a start that failed once `starting` was
   sent, and when a running session ends by itself. A refused command sends nothing.

@@ -34,6 +34,62 @@ for (const size of [
   });
 }
 
+// TASK-290 AC-3: the sidebar brand shows the app icon, loaded, 26 by 26 px, left of the name and
+// above the search box, in both colour schemes.
+for (const colorScheme of ["light", "dark"] as const) {
+  test.describe(`${colorScheme} scheme`, () => {
+    test.use({ colorScheme });
+    test("the brand icon loads at 26 px above the search box", async ({ page }) => {
+      await page.goto("/");
+      await expect(page.getByRole("heading", { name: "Today", level: 1 })).toBeVisible();
+      const icon = page.locator(".sb .brand > img");
+      await expect(icon).toHaveAttribute("src", "/interlo-icon.svg");
+      await expect(icon).toBeVisible();
+      await expect
+        .poll(() => icon.evaluate((img: HTMLImageElement) => img.naturalWidth))
+        .toBeGreaterThan(0);
+      const box = await icon.boundingBox();
+      const search = await page
+        .getByRole("button", { name: /Search or run a command/ })
+        .boundingBox();
+      expect(box).not.toBeNull();
+      expect(search).not.toBeNull();
+      expect(box!.width).toBe(26);
+      expect(box!.height).toBe(26);
+      expect(box!.y + box!.height).toBeLessThanOrEqual(search!.y);
+      // The name is a text node, so its on-screen box comes from a Range.
+      const nameLeft = await page.locator(".sb .brand").evaluate((brand) => {
+        const range = document.createRange();
+        range.selectNodeContents(brand.lastChild as Node);
+        return range.getBoundingClientRect().left;
+      });
+      expect(box!.x + box!.width).toBeLessThanOrEqual(nameLeft);
+    });
+  });
+}
+
+// TASK-290 AC-1: on screen, top to bottom, the entries read Home, Live meeting, Meetings,
+// Workspace, Setup. DOM order alone does not prove this: CSS `order` can move a flex item.
+test("the sidebar shows Workspace fourth on screen, between Meetings and Setup", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Today", level: 1 })).toBeVisible();
+  const nav = page.getByRole("navigation", { name: "Main" });
+  const tops: number[] = [];
+  for (const name of ["Home", "Live meeting", "Meetings", "Workspace", "Setup"]) {
+    const entry = nav.getByRole("button", { name, exact: true });
+    await expect(entry).toBeVisible();
+    tops.push((await entry.boundingBox())!.y);
+  }
+  await expect(
+    nav.getByRole("button", { name: "Workspace", exact: true }).locator("svg"),
+  ).toBeVisible();
+  for (let i = 1; i < tops.length; i++) {
+    expect(tops[i], `entry ${i} is below entry ${i - 1}`).toBeGreaterThan(tops[i - 1]);
+  }
+});
+
 // Real-window finding (M1-51, part B): below 760 px the sidebar became a row that clipped its
 // entries, hid Settings, and the top bar ran out of the window. At every width below 960 px
 // nothing may scroll sideways, every control must be inside the window, and Settings must stay

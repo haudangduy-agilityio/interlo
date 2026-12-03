@@ -75,6 +75,44 @@ describe("sidebar (AC-12, AC-32)", () => {
   });
 });
 
+describe("Workspace entry and brand icon (TASK-290 AC-1 to AC-3)", () => {
+  it("keeps Workspace fourth, between Meetings and Setup", async () => {
+    renderApp(ready());
+    await screen.findByText("Everything is ready on this Mac.");
+    const nav = within(mainNav());
+    const rendered = nav.getAllByRole("button");
+    const expected = ["Home", "Live meeting", "Meetings", "Workspace", "Setup"].map((name) =>
+      nav.getByRole("button", { name }),
+    );
+    expect(rendered).toEqual(expected);
+    expect(rendered[3].querySelector("svg")).toBeTruthy();
+  });
+
+  it("opens the Workspace page and marks only that entry as current", async () => {
+    const { user } = renderApp(ready());
+    const nav = within(mainNav());
+    await user.click(nav.getByRole("button", { name: "Workspace" }));
+    expect(await screen.findByRole("heading", { name: "Workspace", level: 1 })).toBeTruthy();
+    const current = nav
+      .getAllByRole("button")
+      .filter((b) => b.getAttribute("aria-current") === "page");
+    expect(current).toEqual([nav.getByRole("button", { name: "Workspace" })]);
+  });
+
+  it("shows the app icon first in the brand row, 26 px and decorative, then the name", async () => {
+    renderApp(ready());
+    const brand = sidebar().querySelector(".brand") as HTMLElement;
+    const icon = brand.firstElementChild as HTMLImageElement;
+    expect(icon.tagName).toBe("IMG");
+    expect(icon.getAttribute("src")).toBe("/interlo-icon.svg");
+    expect(icon.getAttribute("width")).toBe("26");
+    expect(icon.getAttribute("height")).toBe("26");
+    expect(icon.getAttribute("alt")).toBe("");
+    expect(brand.childNodes).toHaveLength(2);
+    expect(brand.lastChild?.textContent).toBe("Interlo");
+  });
+});
+
 describe("Setup badge and Local-only card (AC-13, AC-14)", () => {
   it("shows how many setup items are not ready, from the setup check", async () => {
     renderApp();

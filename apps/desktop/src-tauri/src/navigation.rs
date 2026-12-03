@@ -42,65 +42,43 @@ pub fn guard<R: Runtime>() -> TauriPlugin<R> {
         })
         .on_page_load(|webview, payload| {
             let app = webview.app_handle();
-            #[cfg(not(feature = "demo-data"))]
-            {
-                let session = app.state::<Session>();
-                stop_session_for_page_load(
-                    webview.label(),
-                    payload.event(),
-                    session.is_active(),
-                    || {
-                        let _ = session.stop(app);
-                    },
-                );
-            }
-            #[cfg(feature = "demo-data")]
-            {
-                let state = app.state::<MeetingState>();
-                stop_session_for_page_load(
-                    webview.label(),
-                    payload.event(),
-                    state.is_running(),
-                    || {
-                        let _ = crate::commands::meeting::stop(&state, app);
-                    },
-                );
-            }
+            on_main_page_load(webview.label(), payload.event(), || {
+                #[cfg(not(feature = "demo-data"))]
+                app.state::<Session>().page_replaced(app);
+                #[cfg(feature = "demo-data")]
+                {
+                    // Without a meeting the stop changes nothing.
+                    let _ = crate::commands::meeting::stop(&app.state::<MeetingState>(), app);
+                }
+            });
         })
         .build()
 }
 
-/// Stop once when the page begins loading, but leave the first idle load alone.
-fn stop_session_for_page_load(
-    label: &str,
-    event: PageLoadEvent,
-    active: bool,
-    stop: impl FnOnce(),
-) {
-    if label == "main" && event == PageLoadEvent::Started && active {
-        stop();
+/// Run `replaced` once, when a new main page begins to load. A finished load and
+/// the load of another window replace nothing.
+fn on_main_page_load(label: &str, event: PageLoadEvent, replaced: impl FnOnce()) {
+    if label == "main" && event == PageLoadEvent::Started {
+        replaced();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::RunState;
+    use crate::session::testing::{start_args, ReleaseOnDrop, Rig};
     use tauri::Url;
+
+    /// The page-load handler of the default build on a test session.
+    fn load(rig: &Rig, label: &str, event: PageLoadEvent) {
+        on_main_page_load(label, event, || rig.session.page_replaced(&rig.events));
+    }
 
     #[test]
     fn a_page_load_stops_only_an_active_session() {
-        use crate::session::testing::Rig;
-        use tauri::webview::PageLoadEvent;
-
         let rig = Rig::new();
-        stop_session_for_page_load(
-            "main",
-            PageLoadEvent::Started,
-            rig.session.is_active(),
-            || {
-                rig.stop().unwrap();
-            },
-        );
+        load(&rig, "main", PageLoadEvent::Started);
         assert!(!rig.session.is_active());
         assert!(
             rig.events.all().is_empty(),
@@ -109,38 +87,19 @@ mod tests {
         assert_eq!(rig.fake.open_captures(), 0);
 
         rig.start().unwrap();
-        stop_session_for_page_load(
-            "main",
-            PageLoadEvent::Finished,
-            rig.session.is_active(),
-            || {
-                panic!("the finished event must not stop twice");
-            },
-        );
+        on_main_page_load("main", PageLoadEvent::Finished, || {
+            panic!("the finished event must not stop twice");
+        });
         assert!(rig.session.is_active(), "finish is not a second stop");
 
-        stop_session_for_page_load(
-            "captions",
-            PageLoadEvent::Started,
-            rig.session.is_active(),
-            || {
-                rig.stop().unwrap();
-            },
-        );
+        load(&rig, "captions", PageLoadEvent::Started);
         assert!(
             rig.session.is_active(),
             "another webview load does not stop the session"
         );
         assert_eq!(rig.fake.open_captures(), 1);
 
-        stop_session_for_page_load(
-            "main",
-            PageLoadEvent::Started,
-            rig.session.is_active(),
-            || {
-                rig.stop().unwrap();
-            },
-        );
+        load(&rig, "main", PageLoadEvent::Started);
         assert!(!rig.session.is_active());
         assert_eq!(
             rig.fake.open_captures(),
@@ -151,6 +110,55 @@ mod tests {
             rig.events.statuses().last(),
             Some(&crate::events::RunState::Idle)
         );
+    }
+
+    /// A load that must end nothing.
+    fn load_what_stops_nothing(rig: &Rig) {
+        load(rig, "main", PageLoadEvent::Finished);
+        load(rig, "captions", PageLoadEvent::Started);
+    }
+
+    #[test]
+    fn a_finished_event_or_another_window_stops_nothing() {
+        // A pending start.
+        let rig = Rig::new();
+        let page = rig.request();
+        load_what_stops_nothing(&rig);
+        rig.run(page, &start_args("speak", true))
+            .expect("the pending start runs");
+        assert_eq!(rig.fake.open_captures(), 1);
+
+        // A starting session.
+        let rig = Rig::new();
+        let gate = &rig.fake.load_gate;
+        gate.hold();
+        std::thread::scope(|scope| {
+            let _release = ReleaseOnDrop(gate);
+            let held = scope.spawn(|| rig.start());
+            gate.wait_for_arrival(1);
+            load_what_stops_nothing(&rig);
+            gate.release();
+            held.join().unwrap().expect("the held start runs");
+        });
+
+        // A running session.
+        load_what_stops_nothing(&rig);
+        assert!(rig.session.is_active());
+        assert_eq!(rig.fake.open_captures(), 1);
+        assert_eq!(rig.events.statuses().last(), Some(&RunState::Running));
+    }
+
+    #[test]
+    fn a_page_load_with_nothing_to_end_changes_nothing() {
+        let rig = Rig::new();
+
+        load(&rig, "main", PageLoadEvent::Started);
+
+        assert!(rig.events.all().is_empty(), "{:?}", rig.events.all());
+        assert!(rig.fake.opened.lock().unwrap().is_empty());
+        assert!(!rig.session.privacy_policy().is_session_active());
+        rig.start().expect("a start requested afterwards runs");
+        assert_eq!(rig.events.statuses().last(), Some(&RunState::Running));
     }
 
     fn url(text: &str) -> Url {
