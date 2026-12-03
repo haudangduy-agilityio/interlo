@@ -154,25 +154,25 @@ pub fn start_on_detected_facts(
 
 /// True while a meeting runs or starts.
 #[cfg(not(feature = "demo-data"))]
-pub(crate) fn meeting_running(app: &AppHandle) -> bool {
+pub(crate) fn meeting_running<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
     app.state::<Session>().is_active()
 }
 
 /// See the variant above: the sample flow of a `demo-data` build.
 #[cfg(feature = "demo-data")]
-pub(crate) fn meeting_running(app: &AppHandle) -> bool {
+pub(crate) fn meeting_running<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
     app.state::<MeetingState>().is_running()
 }
 
 /// The privacy policy as it is now.
 #[cfg(not(feature = "demo-data"))]
-pub(crate) fn policy(app: &AppHandle) -> PrivacyPolicy {
+pub(crate) fn policy<R: tauri::Runtime>(app: &AppHandle<R>) -> PrivacyPolicy {
     app.state::<Session>().privacy_policy()
 }
 
 /// A `demo-data` build has no session, so only the download hosts apply.
 #[cfg(feature = "demo-data")]
-pub(crate) fn policy(_app: &AppHandle) -> PrivacyPolicy {
+pub(crate) fn policy<R: tauri::Runtime>(_app: &AppHandle<R>) -> PrivacyPolicy {
     download_policy()
 }
 
@@ -216,13 +216,23 @@ impl<'de, R: Runtime> CommandArg<'de, R> for StartPage {
     }
 }
 
+#[cfg(all(test, not(feature = "demo-data")))]
+impl StartPage {
+    /// The page of a request that arrives now, for a test that calls the
+    /// command itself.
+    pub(crate) fn of_new_request(session: &Session) -> Self {
+        session.start_requested();
+        Self(session.take_requested_page())
+    }
+}
+
 /// Waits for the setup check and the load, so it runs on a blocking thread and
 /// holds nothing that `stop_meeting` needs.
 #[cfg(not(feature = "demo-data"))]
 #[tauri::command]
-pub async fn start_meeting(
+pub async fn start_meeting<R: tauri::Runtime>(
     page: StartPage,
-    app: AppHandle,
+    app: AppHandle<R>,
     mode: String,
     meeting_app_id: String,
     checks: StartChecks,

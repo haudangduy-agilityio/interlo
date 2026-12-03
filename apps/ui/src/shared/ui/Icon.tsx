@@ -10,6 +10,7 @@ const PATHS = {
   play: "M8 5v14l11-7z",
   stop: "M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z",
   chev: "m6 9 6 6 6-6",
+  back: "m15 6-6 6 6 6",
   panel: "M5.5 5h13A2 2 0 0 1 20.5 7v10a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM9.5 5v14",
   check: "m5 12 5 5L20 7",
   download: "M12 4v11M7 11l5 5 5-5M5 20h14",

@@ -328,6 +328,15 @@ describe("IPC contract fixtures: errors", () => {
     expect(String(error.message)).toMatch(/^Confirm before starting: .+\.$/);
   });
 
+  it("the model download error fixture is returned by the mock transport", async () => {
+    const expected = fixture("ipc_error_model_error.json") as IpcError;
+    const transport = createMockTransport({ modelDownloadError: expected as IpcError });
+    const client = createClient(transport);
+    await expect(client.downloadModel({ id: "sr", licenceAccepted: true })).rejects.toEqual(
+      expected,
+    );
+  });
+
   it("the setup-incomplete error uses the start-gate wording", () => {
     const error = asRecord(fixture("ipc_error_setup_incomplete.json"));
     expect(String(error.message)).toMatch(/^Finish setup first\. Not turned on yet: .+\.$/);

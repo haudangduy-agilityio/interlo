@@ -19,10 +19,38 @@ export interface ModelDownloadControlProps {
   compact?: boolean;
 }
 
+/** True while a model downloads: the list says so, or a running event arrived first. */
+export function isModelActive(
+  state: ModelState | SetupItemState,
+  event: ModelsProgressEvent | undefined,
+): boolean {
+  // The list can say "downloading" or "installing" before the first event, so that counts too.
+  const listSaysRunning = state === "downloading" || state === "installing";
+  return state !== "ok" && (isActiveDownload(event) || listSaysRunning);
+}
+
+export interface ModelProgressLineProps {
+  label: string;
+  event?: ModelsProgressEvent;
+  onCancel: () => void;
+}
+
+/** The progress bar and Cancel of one running download, for a row that places it itself. */
+export function ModelProgressLine({ label, event, onCancel }: ModelProgressLineProps) {
+  return (
+    <DownloadProgress
+      label={label}
+      event={isActiveDownload(event) ? event : undefined}
+      onCancel={onCancel}
+    />
+  );
+}
+
 /**
  * What a model row offers next: a Download button when the model is missing or
  * failed, or a progress bar with Cancel while a download runs. Nothing when the
- * model is ready. The Models tab and the setup list both use it.
+ * model is ready. The Models tab uses it as it is. A `compact` control (a Setup row) draws the
+ * Download button only: the row places the progress line itself, under the whole row.
  */
 export function ModelDownloadControl({
   id,
@@ -35,9 +63,7 @@ export function ModelDownloadControl({
   compact = false,
 }: ModelDownloadControlProps) {
   const t = useT();
-  // The list can say "downloading" or "installing" before the first event, so that counts too.
-  const listSaysRunning = state === "downloading" || state === "installing";
-  const active = state !== "ok" && (isActiveDownload(event) || listSaysRunning);
+  const active = isModelActive(state, event);
   const canDownload = !active && (state === "missing" || state === "error");
   return (
     <>
@@ -52,12 +78,8 @@ export function ModelDownloadControl({
           {t("common.download")}
         </Button>
       ) : null}
-      {active ? (
-        <DownloadProgress
-          label={label}
-          event={isActiveDownload(event) ? event : undefined}
-          onCancel={() => onCancel(id)}
-        />
+      {active && !compact ? (
+        <ModelProgressLine label={label} event={event} onCancel={() => onCancel(id)} />
       ) : null}
     </>
   );

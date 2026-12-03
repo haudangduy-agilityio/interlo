@@ -16,3 +16,11 @@ export async function findSetupRow(title: string): Promise<HTMLElement> {
   const [first] = await screen.findAllByText(title, { selector: TITLE });
   return first.closest("li") as HTMLElement;
 }
+
+/**
+ * The fix sentences of a row, by their full text. "Re-check" sits in its own no-break span, so
+ * `getByText` cannot match the whole sentence: read the text content instead.
+ */
+export function fixSentences(row: HTMLElement): string[] {
+  return [...row.querySelectorAll(".setup-fix")].map((el) => el.textContent ?? "");
+}

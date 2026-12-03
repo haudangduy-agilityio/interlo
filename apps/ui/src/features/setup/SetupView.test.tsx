@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SETUP_ITEM_LABEL, setupFixText } from "../../ipc/labels";
 import type { ModelsProgressEvent, SetupItem, SetupItemState, SetupStatus } from "../../ipc/types";
-import { setupRow } from "../../shared/testing/setupRow";
+import { fixSentences, setupRow } from "../../shared/testing/setupRow";
 import { SetupView, type SetupViewProps } from "./SetupView";
 
 afterEach(cleanup);
@@ -302,8 +302,30 @@ describe("Setup row extra lines (AC-5)", () => {
       renderSetup(status({ [id]: state }));
       const fix = setupFixText({ id, state });
       expect(fix.length).toBeGreaterThan(0);
-      expect(within(setupRow(title)).getByText(fix)).toBeTruthy();
+      expect(fixSentences(setupRow(title))).toContain(fix);
     }
+  });
+
+  // TASK-280 AC-1: "Re-check" never breaks at its hyphen.
+  it("wraps Re-check of every fix sentence in a no-break span and keeps the text", () => {
+    renderSetup(status({ mic: "missing", tr: "installing", enV: "error" }));
+    const sentences = [...document.querySelectorAll(".setup-fix")];
+    expect(sentences.length).toBeGreaterThanOrEqual(3);
+    for (const p of sentences) {
+      const spans = [...p.querySelectorAll(".nobreak")];
+      expect(spans.map((s) => s.textContent)).toEqual(["Re-check"]);
+      expect(p.textContent).toMatch(/choose Re-check\.$/);
+    }
+  });
+
+  it("wraps Re-check of the setup step in a no-break span", async () => {
+    renderSetup(status({ vmic: "missing" }));
+    const row = setupRow("Virtual microphone (16 channels)");
+    await userEvent.click(within(row).getByRole("button", { name: "Show setup steps" }));
+    const spans = [
+      ...within(row).getByRole("list", { name: "Setup steps" }).querySelectorAll(".nobreak"),
+    ];
+    expect(spans.map((s) => s.textContent)).toEqual(["Re-check"]);
   });
 
   it("a ready row shows no fix sentence", () => {
@@ -331,7 +353,11 @@ describe("Setup row extra lines (AC-5)", () => {
     const steps = within(row).getByRole("list", { name: "Setup steps" });
     expect(steps.parentElement).toBe(row);
     expect(within(steps).getAllByRole("listitem")).toHaveLength(3);
-    expect(within(steps).getByText(/choose Re-check\.$/)).toBeTruthy();
+    expect(
+      within(steps)
+        .getAllByRole("listitem")
+        .some((li) => /choose Re-check\.$/.test(li.textContent ?? "")),
+    ).toBe(true);
     await userEvent.click(within(row).getByRole("button", { name: "Hide setup steps" }));
     expect(within(row).queryByRole("list", { name: "Setup steps" })).toBeNull();
   });
@@ -423,6 +449,24 @@ describe("Check and finish card (AC-7)", () => {
     expect((buttons[0] as HTMLButtonElement).disabled).toBe(false);
   });
 
+  // TASK-280 AC-3 (owner decision D1): the real playback is its own ticket.
+  it.each([
+    ["ready", {}],
+    ["missing", { enV: "missing" }],
+  ] as const)(
+    "Play test phrase is a disabled button described Not available yet when English voices are %s",
+    (_, states) => {
+      renderSetup(status(states));
+      const button = within(card("Check and finish")).getByRole("button", {
+        name: /Play test phrase/,
+      }) as HTMLButtonElement;
+      expect(button.disabled).toBe(true);
+      expect(button.querySelector("svg")).toBeTruthy();
+      const hint = document.getElementById(button.getAttribute("aria-describedby") ?? "");
+      expect(hint?.textContent).toBe("Not available yet");
+    },
+  );
+
   it("has exactly one primary button on the page, Finish setup", () => {
     const { container } = renderSetup(status({}));
     const primary = container.querySelectorAll(".btn--primary");
@@ -492,5 +536,65 @@ describe("Setup states kept (AC-8)", () => {
       within(row).getByRole("button", { name: "Cancel download Speech recognition model" }),
     );
     expect(onCancel).toHaveBeenCalledWith("sr");
+  });
+
+  // TASK-280 AC-2: the right cell holds the chip only; the progress line is a block under the row.
+  it("an installing model row keeps the chip in the right cell and the progress under the row", async () => {
+    const onCancel = vi.fn();
+    const event: ModelsProgressEvent = {
+      id: "tr",
+      receivedBytes: 50,
+      totalBytes: 100,
+      state: "downloading",
+    };
+    renderSetup(status({ tr: "installing" }), { progress: { tr: event }, onCancel });
+    const row = setupRow("Translation");
+    const bar = within(row).getByRole("progressbar");
+    const line = bar.closest(".download") as HTMLElement;
+    expect(line.parentElement).toBe(row);
+    expect(cell(row).contains(line)).toBe(false);
+    expect(within(cell(row)).getByText("Installing")).toBeTruthy();
+    expect(within(cell(row)).queryByRole("progressbar")).toBeNull();
+    expect(within(cell(row)).queryByRole("button")).toBeNull();
+    // The licence chip stays in the description, not in the progress block.
+    const chip = within(row).getByText("Non-commercial data");
+    expect(row.querySelector(".step__desc")?.contains(chip)).toBe(true);
+    expect(line.contains(chip)).toBe(false);
+    await userEvent.click(
+      within(line).getByRole("button", { name: "Cancel download Translation model" }),
+    );
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onCancel).toHaveBeenCalledWith("tr");
+  });
+
+  it("the list alone saying installing, with no event, still puts the line under the row", () => {
+    renderSetup(status({ viV: "installing" }));
+    const row = setupRow("Vietnamese voices");
+    const line = within(row).getByRole("progressbar").closest(".download") as HTMLElement;
+    expect(line.parentElement).toBe(row);
+    expect(within(cell(row)).getByText("Installing")).toBeTruthy();
+  });
+
+  it("a running event shows the Installing chip even when the list still says missing", () => {
+    const event: ModelsProgressEvent = {
+      id: "enV",
+      receivedBytes: 10,
+      totalBytes: 100,
+      state: "downloading",
+    };
+    renderSetup(status({ enV: "missing" }), { progress: { enV: event } });
+    const row = setupRow("English voices");
+    expect(within(cell(row)).getByText("Installing")).toBeTruthy();
+    expect(within(row).queryByRole("button", { name: /^Download/ })).toBeNull();
+    expect(fixSentences(row)).toEqual(["Wait until the install finishes, then choose Re-check."]);
+  });
+
+  it("a missing model row still offers Download in the right cell and no progress line", () => {
+    renderSetup(status({ sr: "missing" }));
+    const row = setupRow("Speech recognition");
+    expect(
+      within(cell(row)).getByRole("button", { name: "Download Speech recognition model" }),
+    ).toBeTruthy();
+    expect(row.querySelector(".download")).toBeNull();
   });
 });

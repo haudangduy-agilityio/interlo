@@ -175,7 +175,7 @@ fn the_start_command_reads_the_page_before_its_other_arguments() {
     let source = read_code("src/commands/meeting.rs");
     let (_, command) = source
         .split_once(
-            "#[cfg(not(feature = \"demo-data\"))]\n#[tauri::command]\npub async fn start_meeting(",
+            "#[cfg(not(feature = \"demo-data\"))]\n#[tauri::command]\npub async fn start_meeting<R: tauri::Runtime>(",
         )
         .expect("the start command of the default build");
     let first = command.split([',', ')']).next().unwrap_or_default().trim();

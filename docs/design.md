@@ -176,6 +176,11 @@ There is no spacing scale: the wireframe has none. Do not add spacing tokens bef
 | Setup page: row | grid 28 px / 1fr / auto, 12 px gap, 12 px 0 padding, a `line` hairline above every row but the first |
 | Setup page: number circle | 26 px, `radius-pill`, `size-12`, bold; a tick on `acc-soft` when ready |
 | Setup page: header and card text | header row 12 px gap, items centred; card title `size-16`; card subtitle `size-13` in `mute`, margin 2 px 0 10 px |
+| Setup page: model row that installs | the right cell holds the Installing chip only; the progress bar and Cancel are a block under the whole row (`grid-column: 1 / -1`); the title column is narrower than in the ready row only by the extra width of the Installing chip over the Ready chip (35 px) |
+| Setup page: "Re-check" in a sentence | one line, never split at its hyphen |
+| Sidebar chips | the Live item shows a live chip with a dot while a meeting runs; the Meetings item shows the number of meetings (no chip at 0 or when the list cannot be read); both sit at the right end of the item and carry a hidden text |
+| Top bar: Live chip | "Live" and the elapsed time as `HH:MM:SS` in tabular figures, hours not capped, digits hidden from assistive technology; "paused" after it while both directions are muted; "Live" alone while the meeting has no start time |
+| Top bar: back chip | the back icon and "Meetings", first in the toolbar, on the meeting detail page only |
 | Compact live window | 360 px wide, 22 px from the right and bottom |
 | Subtitle bar | 640 px wide at most, 96 px from the bottom |
 | Menu bar | 28 px high |
@@ -211,3 +216,10 @@ What is still open:
 |---|---|---|
 | Layout of Live, Meetings and detail, Workspace, settings sheet and dialogs (Setup and the shell are done, TASK-272) | the old single-column layout, restyled with the tokens | the wireframe layout (tickets M1-51a to M1-51e) |
 | `Toggle`, `Field` | not built | the wireframe components (X-50) |
+| Setup: "Play test phrase" | a disabled "Not available yet" button; no playback (owner decision D1 of TASK-280) | plays a test phrase through the headphones once the English voice is ready (#289) |
+| Setup: Models RAM | the caption has no number | the memory the models need (#279) |
+| Top bar: back chip | on the meeting detail page only (owner decision D4 of TASK-280) | the wireframe draws it on every page |
+| Top bar: Live chip clock | keeps counting while the meeting is paused (owner decision D2 of TASK-280) | the wireframe stops the clock while paused |
+| Sidebar: search button | disabled, "Not available yet" | the command bar, Cmd+K (#129) |
+| Sidebar: Workspace entry, app icon | a Workspace entry; the brand shows the app icon | the wireframe has no Workspace entry and draws a green square mark (#290) |
+| Sidebar: Meetings count at 0 | no chip when there is no saved meeting (owner-approved TASK-280 spec, AC-5) | the wireframe shows "0" |

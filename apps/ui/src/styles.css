@@ -547,6 +547,10 @@ a {
   flex-basis: 100%;
   margin: 0;
 }
+/* A hyphenated button name in a sentence ("Re-check") stays on one line. */
+.nobreak {
+  white-space: nowrap;
+}
 
 /* ---------- Setup page (TASK-272): header, numbered rows, card subtitle ---------- */
 .setup__head {
@@ -626,6 +630,11 @@ a {
   justify-content: flex-end;
 }
 .step > .steps {
+  grid-column: 1 / -1;
+}
+/* The progress bar and Cancel of a model that installs: a block under the whole row, so the
+   right cell keeps only the chip and the title column keeps its width. */
+.step > .download {
   grid-column: 1 / -1;
 }
 .card .banner__text {
@@ -895,6 +904,10 @@ a {
   color: var(--acc);
   background: var(--acc-soft);
   border-color: transparent;
+}
+/* The elapsed time in the Live chip: figures of one width, so the chip does not jiggle. */
+.topbar__clock {
+  font-variant-numeric: tabular-nums;
 }
 .dot {
   width: 8px;

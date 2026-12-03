@@ -27,9 +27,9 @@ follows a redirect to another host" in D-136 item (c) and in FR-75.
 
 - The hash is the final guard: even a redirect inside the list cannot deliver a
   file that is not the pinned one.
-- `check_redirect` in `crates/model-store` already implements the allow-list
-  and https rule for one hop. The downloader calls it for every hop and stops
-  at the hop limit.
+- `GuardedClient` in `meeting-core` checks https and the current model-host
+  policy for every request. `model-store` resolves each redirect and sends its
+  target through that guard before following it.
 - X-16 is split (D-174). Part (a), the http and redirect tests, is part of the
   done checks of M1-04 and M1-42. Part (b) stays in X-16: a CI check that no
   crate outside the policy opens a socket, proven by a planted rogue crate.

@@ -586,3 +586,35 @@ fn contract_states_the_export_rule() {
         "the export rule is missing"
     );
 }
+
+#[test]
+fn ipc_contract_doc_states_the_batching_rule() {
+    // Line wraps are not part of the rule.
+    let doc = contract_text()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let window = interlo_desktop::events::CAPTION_WINDOW_MS;
+
+    assert!(
+        !doc.contains("is not batched"),
+        "the old line says that captions are not batched"
+    );
+    for needed in [
+        "`meeting://caption` is batched".to_string(),
+        format!("one batch per {window} ms"),
+        "`CAPTION_WINDOW_MS`".to_string(),
+        "one event per `lineId`".to_string(),
+        // The whole sentence: "before `idle`" also stands in another rule.
+        "Queued captions go out before any voice, latency or banner event and before `idle`; \
+         no caption follows a stop."
+            .to_string(),
+        "Transcript is not being saved.".to_string(),
+    ] {
+        assert!(doc.contains(&needed), "ipc-contract.md lacks: {needed}");
+    }
+    assert_eq!(
+        interlo_desktop::session::feed::JOURNAL_WARNING,
+        "Transcript is not being saved."
+    );
+}

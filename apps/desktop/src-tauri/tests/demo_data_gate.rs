@@ -342,6 +342,7 @@ mod default_start {
             models,
             shared_policy(),
             Arc::new(MonotonicClock::default()),
+            None,
         )
     }
 

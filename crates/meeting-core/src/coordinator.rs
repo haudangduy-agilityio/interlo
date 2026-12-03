@@ -64,6 +64,54 @@ pub enum CoordinatorError {
     IllegalTransition(#[from] session::IllegalTransition),
 }
 
+impl CoordinatorError {
+    /// A short code for logs. It holds no transcript text.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::SegmentFinal { .. } => "segment_final",
+            Self::StaleSegmentRevision { .. } => "stale_segment_revision",
+            Self::UnknownSourceSegment(_) => "unknown_source_segment",
+            Self::StaleTranslationSource { .. } => "stale_translation_source",
+            Self::StaleTranslationRevision(_) => "stale_translation_revision",
+            Self::StaleFailure(_) => "stale_failure",
+            Self::TranslationOfOtherSegment { .. } => "translation_of_other_segment",
+            Self::TranslationFinal(_) => "translation_final",
+            Self::SegmentHasFinalTranslation { .. } => "segment_has_final_translation",
+            Self::RevisionOverflow(_) => "revision_overflow",
+            Self::IllegalTransition(_) => "illegal_transition",
+        }
+    }
+}
+
+/// Why `apply_event` did not apply an envelope. `apply` reports it as
+/// `Duplicate` or `Rejected(text)` with the `Display` form below.
+#[derive(Debug, PartialEq, Eq, Error)]
+pub enum Refused {
+    #[error("duplicate event")]
+    Duplicate,
+    #[error("session mismatch: {0}")]
+    SessionMismatch(String),
+    #[error("out of order: sequence {offered} <= {last}")]
+    OutOfOrder { offered: u64, last: u64 },
+    #[error("unknown or invalid event: {0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Rule(#[from] CoordinatorError),
+}
+
+impl Refused {
+    /// A short code for logs. It holds no transcript text.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Duplicate => "duplicate",
+            Self::SessionMismatch(_) => "session_mismatch",
+            Self::OutOfOrder { .. } => "out_of_order",
+            Self::Invalid(_) => "invalid_event",
+            Self::Rule(rule) => rule.code(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applied {
     Applied,
@@ -78,6 +126,8 @@ pub struct Caption {
     pub start_ms: u64,
     pub source_text: String,
     pub source_status: SegmentStatus,
+    pub source_revision: u32,
+    pub source_language: Language,
     /// Present only when a translation matches the current source revision.
     pub target_text: Option<String>,
     pub target_language: Option<Language>,
@@ -138,7 +188,7 @@ fn rank(t: &TranslationSegment) -> (bool, bool, u32) {
     )
 }
 
-fn opposite(language: Language) -> Language {
+pub(crate) fn opposite(language: Language) -> Language {
     match language {
         Language::En => Language::Vi,
         Language::Vi => Language::En,
@@ -191,23 +241,31 @@ impl SessionView {
     }
 
     pub fn apply(&mut self, env: &Envelope) -> Applied {
+        match self.apply_event(env) {
+            Ok(()) => Applied::Applied,
+            Err(Refused::Duplicate) => Applied::Duplicate,
+            Err(refused) => Applied::Rejected(refused.to_string()),
+        }
+    }
+
+    /// Like `apply`, with the typed reason of a refusal.
+    pub fn apply_event(&mut self, env: &Envelope) -> Result<(), Refused> {
         if env.session_id != self.session_id {
-            return Applied::Rejected(format!("session mismatch: {}", env.session_id));
+            return Err(Refused::SessionMismatch(env.session_id.clone()));
         }
         if self.seen_event_ids.contains(&env.event_id) {
-            return Applied::Duplicate;
+            return Err(Refused::Duplicate);
         }
         if env.sequence <= self.last_sequence {
-            return Applied::Rejected(format!(
-                "out of order: sequence {} <= {}",
-                env.sequence, self.last_sequence
-            ));
+            return Err(Refused::OutOfOrder {
+                offered: env.sequence,
+                last: self.last_sequence,
+            });
         }
-        let event = match env.event() {
-            Ok(e) => e,
-            Err(err) => return Applied::Rejected(format!("unknown or invalid event: {err}")),
-        };
-        let result = match event {
+        let event = env
+            .event()
+            .map_err(|err| Refused::Invalid(err.to_string()))?;
+        match event {
             EventPayload::TranscriptSegmentUpdated(seg) => self.apply_segment(seg),
             EventPayload::TranslationSegmentUpdated(tr) => self.apply_translation(tr),
             EventPayload::TranslationSegmentFailed(f) => self.apply_translation_failure(
@@ -224,15 +282,10 @@ impl SessionView {
                 Ok(())
             }
             EventPayload::EgressBlocked { .. } => Ok(()),
-        };
-        match result {
-            Ok(()) => {
-                self.last_sequence = env.sequence;
-                self.seen_event_ids.insert(&env.event_id);
-                Applied::Applied
-            }
-            Err(reason) => Applied::Rejected(reason.to_string()),
-        }
+        }?;
+        self.last_sequence = env.sequence;
+        self.seen_event_ids.insert(&env.event_id);
+        Ok(())
     }
 
     fn apply_segment(&mut self, seg: TranscriptSegment) -> Result<(), CoordinatorError> {
@@ -398,24 +451,35 @@ impl SessionView {
         });
         segments
             .into_iter()
-            .map(|seg| {
-                let tr = self
-                    .shown_translation(&seg.segment_id)
-                    .filter(|t| t.source_revision == seg.revision);
-                Caption {
-                    segment_id: seg.segment_id.clone(),
-                    source_id: seg.source_id.clone(),
-                    start_ms: seg.start_ms,
-                    source_text: seg.text.clone(),
-                    source_status: seg.status,
-                    target_text: tr
-                        .filter(|t| t.status != TranslationStatus::Failed)
-                        .map(|t| t.text.clone()),
-                    target_language: tr.map(|t| t.target_language),
-                    translation_status: tr.map(|t| t.status),
-                }
-            })
+            .map(|seg| self.caption_of(seg))
             .collect()
+    }
+
+    /// The caption of one segment, without building or sorting the others.
+    pub fn caption(&self, segment_id: &str) -> Option<Caption> {
+        self.segments
+            .get(segment_id)
+            .map(|seg| self.caption_of(seg))
+    }
+
+    fn caption_of(&self, seg: &TranscriptSegment) -> Caption {
+        let tr = self
+            .shown_translation(&seg.segment_id)
+            .filter(|t| t.source_revision == seg.revision);
+        Caption {
+            segment_id: seg.segment_id.clone(),
+            source_id: seg.source_id.clone(),
+            start_ms: seg.start_ms,
+            source_text: seg.text.clone(),
+            source_status: seg.status,
+            source_revision: seg.revision,
+            source_language: seg.language,
+            target_text: tr
+                .filter(|t| t.status != TranslationStatus::Failed)
+                .map(|t| t.text.clone()),
+            target_language: tr.map(|t| t.target_language),
+            translation_status: tr.map(|t| t.status),
+        }
     }
 
     pub fn speaker_label(&self, speaker_id: &str) -> Option<&str> {
