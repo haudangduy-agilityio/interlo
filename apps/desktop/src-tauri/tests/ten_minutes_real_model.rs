@@ -40,6 +40,38 @@ const GAP_SAMPLES: usize = 3 * 16_000;
 /// The longest the chain may take for ten minutes of audio (starting value).
 const WAIT: Duration = Duration::from_secs(30 * 60);
 
+/// The folder of a run's journal. The journal holds transcript text, so the folder
+/// goes on every way out of a test, also when an assert fails.
+struct RunFolder(PathBuf);
+
+impl RunFolder {
+    fn new(name: &str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("interlo-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for RunFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_run_folder_goes_when_an_assert_fails() {
+    let mut left = None;
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let folder = RunFolder::new("failed-run").unwrap();
+        std::fs::write(folder.0.join("journal.db"), "text").unwrap();
+        left = Some(folder.0.clone());
+        panic!("a failed assert");
+    }));
+    assert!(failed.is_err());
+    assert!(!left.unwrap().exists());
+}
+
 fn require(dir: &Path, relative: &str) -> Result<PathBuf, String> {
     let path = dir.join(relative);
     if path.is_file() {
@@ -256,10 +288,9 @@ fn ten_minutes_through_the_real_chain_give_each_line_once() -> TestResult {
     }
     println!("sentences fed: {sentences}");
 
-    let folder = std::env::temp_dir().join(format!("interlo-ten-minutes-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder)?;
-    let store = Arc::new(Mutex::new(Store::open(folder.join("journal.db"))?));
+    // Declared first, so it is removed after the store is closed.
+    let folder = RunFolder::new("ten-minutes")?;
+    let store = Arc::new(Mutex::new(Store::open(folder.0.join("journal.db"))?));
     let clock = Arc::new(MonotonicClock::default());
     let feed = Arc::new(CaptionFeed::new(
         "meeting-ten-minutes",
@@ -369,7 +400,5 @@ fn ten_minutes_through_the_real_chain_give_each_line_once() -> TestResult {
         "lines: {chain_captions}; journal rows: {}; replay equal",
         rows.len()
     );
-    drop(store);
-    let _ = std::fs::remove_dir_all(&folder);
     Ok(())
 }

@@ -605,9 +605,10 @@ fn ipc_contract_doc_states_the_batching_rule() {
         format!("one batch per {window} ms"),
         "`CAPTION_WINDOW_MS`".to_string(),
         "one event per `lineId`".to_string(),
-        "before any voice, latency or banner event".to_string(),
-        "before `idle`".to_string(),
-        "no caption follows a stop".to_string(),
+        // The whole sentence: "before `idle`" also stands in another rule.
+        "Queued captions go out before any voice, latency or banner event and before `idle`; \
+         no caption follows a stop."
+            .to_string(),
         "Transcript is not being saved.".to_string(),
     ] {
         assert!(doc.contains(&needed), "ipc-contract.md lacks: {needed}");
