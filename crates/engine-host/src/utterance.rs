@@ -427,6 +427,16 @@ mod tests {
     }
 
     #[test]
+    fn a_tail_under_the_minimum_after_a_quiet_cut_is_dropped() {
+        // An accepted loss: the speech ends 688 samples after the cut.
+        let silences = [(239_200, 239_680, 0.0)];
+        let mut stream = Signal::new(loud_except(&silences));
+        let end = SpeechEvent::End { at_sample: 240_128 };
+        assert_eq!(lengths(&stream.until(240_128, Some(end))), [239_440]);
+        assert_eq!(stream.until(260_096, None), []);
+    }
+
+    #[test]
     fn a_frame_at_the_quiet_level_is_not_quiet() {
         // One such sample in a silent frame gives an RMS of exactly `QUIET_RMS`.
         let spike = f32::from_bits(0x3e60_58df);
