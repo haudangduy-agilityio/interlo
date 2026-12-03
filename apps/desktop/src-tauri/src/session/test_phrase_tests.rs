@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use audio_io::{DeviceInfo, DeviceKind, HeadphoneOpenError, Transport};
 use engine_host::live_chain::Clock;
+use playback::PlayerEvent;
 
 use crate::events::RunState;
 use crate::ipc::{ErrorCode, IpcError, IpcResult, TestPhrase};
-use crate::session::test_phrase::{END_MARGIN, PHRASE};
+use crate::session::test_phrase::{failure_code, END_MARGIN, PHRASE};
 use crate::session::testing::{
     until, working_devices, Headphones, Load, ManualClock, ReleaseOnDrop, Rig, VoiceScript,
     SENTENCE_SAMPLES,
@@ -473,4 +474,22 @@ fn a_start_waits_until_the_ended_test_output_is_closed() {
         closed.expect("the test output closed") < opened.expect("the meeting opened its output"),
         "{journal:?}"
     );
+}
+
+// A failure after the answer has no screen to go to: it goes to the log as a
+// fixed code, never with the phrase.
+#[test]
+fn a_player_failure_after_the_answer_is_logged_by_code() {
+    assert_eq!(
+        failure_code(&PlayerEvent::Started {
+            line: 0,
+            delay_ms: 0
+        }),
+        None
+    );
+    assert_eq!(
+        failure_code(&PlayerEvent::NotSpoken { line: 0 }),
+        Some("not spoken")
+    );
+    assert_eq!(failure_code(&PlayerEvent::OutputLost), Some("output lost"));
 }

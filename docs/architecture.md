@@ -198,7 +198,10 @@ recognition thread -> translation thread -> voice thread (engine-host)
   headphones. The sentence goes through the same player as a meeting sentence, on its
   own player thread. A timer thread closes the output 0.5 s after the sentence; the
   answer's `durationMs` includes those 0.5 s. A play that comes after that length
-  closes the old output itself, so a late timer thread never refuses it. A Start takes the test slot under the
+  closes the old output itself, so a late timer thread never refuses it. A player
+  failure after the answer has no screen to go to: it goes to the log as a fixed
+  code (`test phrase: output lost`, `not spoken`, `player stopped`), never with the
+  sentence. A Start takes the test slot under the
   phase lock and closes the test output before its own session opens the headphones;
   a play still loading then answers `MEETING_RUNNING`. The output is always closed
   while the slot lock is held, so no Start or play finds the slot free while it is

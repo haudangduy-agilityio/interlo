@@ -50,6 +50,8 @@ const HEADPHONES_FAILED: &str = "The headphone output could not be opened.";
 const HEADPHONES: &str = "headphones";
 /// The line number of the phrase on its own player.
 const LINE: u64 = 0;
+/// The log code of a player thread that stopped.
+const PLAYER_STOPPED: &str = "player stopped";
 
 #[derive(Default)]
 enum Slot {
@@ -142,13 +144,34 @@ impl Drop for Claim {
     }
 }
 
-/// The player of the test reports nothing: the timer ends the play.
-struct Unreported;
+/// The player of the test. The answer has gone before the phrase sounds and the
+/// timer ends the play, so a failure has no screen to go to: it goes to the log
+/// as a fixed code, never with the phrase.
+struct Logged;
 
-impl PlayerReport for Unreported {
-    fn report(&self, _event: PlayerEvent) {}
+impl PlayerReport for Logged {
+    fn report(&self, event: PlayerEvent) {
+        if let Some(code) = failure_code(&event) {
+            log_failure(code);
+        }
+    }
 
-    fn crashed(&self, _cut: Option<u64>) {}
+    fn crashed(&self, _cut: Option<u64>) {
+        log_failure(PLAYER_STOPPED);
+    }
+}
+
+/// The log code of a player event that means the phrase was not heard whole.
+pub(super) fn failure_code(event: &PlayerEvent) -> Option<&'static str> {
+    match event {
+        PlayerEvent::Started { .. } => None,
+        PlayerEvent::NotSpoken { .. } => Some("not spoken"),
+        PlayerEvent::OutputLost => Some("output lost"),
+    }
+}
+
+fn log_failure(code: &str) {
+    eprintln!("test phrase: {code}");
 }
 
 /// Waits on the timer thread until the play ends: `thread::sleep` in the app.
@@ -188,7 +211,7 @@ pub(super) fn play(mut claim: Claim, parts: &Parts<'_>) -> IpcResult<TestPhrase>
         .machine
         .open_headphones(name)
         .map_err(|_| headphones_failed())?;
-    let speaker = voice::start(headphones, Arc::clone(parts.clock), Unreported)
+    let speaker = voice::start(headphones, Arc::clone(parts.clock), Logged)
         .map_err(|_| headphones_failed())?;
     let ender = claim.slot.clone();
     let play_id = claim.play;
