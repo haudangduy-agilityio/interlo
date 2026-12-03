@@ -25,13 +25,13 @@ function renderShell(initial?: Partial<AppState>) {
 describe("Shell", () => {
   it("has the five nav entries as buttons and a Settings button", () => {
     const html = renderShell();
-    for (const label of ["Today", "Live meeting", "Meetings", "Workspace", "Setup"]) {
+    for (const label of ["Home", "Live meeting", "Meetings", "Workspace", "Setup"]) {
       expect(html).toContain(`${label}</button>`);
     }
     expect(html).toContain("Settings</button>");
     expect(html).toContain('aria-current="page"');
     expect(NAV_ITEMS.map((n) => n.label)).toEqual([
-      "Today",
+      "Home",
       "Live meeting",
       "Meetings",
       "Workspace",
@@ -65,7 +65,7 @@ describe("Shell", () => {
 
   it("shows each screen when navigated to", () => {
     expect(renderShell({ screen: "meetings" })).toContain("<h1>Meetings</h1>");
-    expect(renderShell({ screen: "setup" })).toContain("<h1>Setup</h1>");
+    expect(renderShell({ screen: "setup" })).toContain("<h1>Set up Interlo</h1>");
     expect(renderShell({ screen: "workspace" })).toContain("<h1>Workspace</h1>");
     expect(renderShell({ screen: "live" })).toContain("<h1>Live meeting</h1>");
   });

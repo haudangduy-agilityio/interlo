@@ -20,8 +20,10 @@ describe("start gate", () => {
     expect(screen.queryByText("Meeting running.")).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Open Setup" }));
-    expect(await screen.findByRole("heading", { name: "Setup" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Download English voice model" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Set up Interlo" })).toBeTruthy();
+    expect(
+      await screen.findByRole("button", { name: "Download English voice model" }),
+    ).toBeTruthy();
   });
 
   it("runs, pauses and stops a meeting once the missing model is downloaded", async () => {
@@ -29,7 +31,7 @@ describe("start gate", () => {
 
     await user.click(await screen.findByRole("button", { name: "Download English voice model" }));
     await acceptLicenceAndDownload(user);
-    expect(await screen.findByText("Setup is complete.")).toBeTruthy();
+    expect(await screen.findByText("8 of 8 ready")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /^Download/ })).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Live meeting" }));

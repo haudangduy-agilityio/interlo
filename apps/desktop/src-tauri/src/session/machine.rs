@@ -1,6 +1,7 @@
 //! What a session reads, loads and opens on this Mac. Tests pass their own.
 
 use std::path::Path;
+use std::time::Duration;
 
 use audio_io::mic::SystemBackend;
 use audio_io::{
@@ -27,6 +28,10 @@ pub trait Machine: Send + Sync {
     /// opened.
     fn setup(&self, meeting_running: &dyn Fn() -> bool) -> SetupAnswer;
 
+    /// Wait until no microphone probe worker is alive, for at most `limit`.
+    /// False when one still is: the microphone must not be opened then.
+    fn probe_idle(&self, limit: Duration) -> bool;
+
     /// Load the speech engines from the model folder.
     fn engines(&self, folder: &Path) -> Result<LoadedEngines, EngineError>;
 
@@ -46,6 +51,10 @@ pub struct ThisMac {
 impl Machine for ThisMac {
     fn setup(&self, meeting_running: &dyn Fn() -> bool) -> SetupAnswer {
         self.setup.answer_system(meeting_running)
+    }
+
+    fn probe_idle(&self, limit: Duration) -> bool {
+        self.setup.probe_idle(limit)
     }
 
     fn engines(&self, folder: &Path) -> Result<LoadedEngines, EngineError> {

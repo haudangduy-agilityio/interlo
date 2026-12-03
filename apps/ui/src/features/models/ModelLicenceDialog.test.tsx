@@ -188,7 +188,7 @@ describe("model licence dialog on Setup", () => {
     await user.click(within(dialog).getByRole("checkbox", { name: "I accept this licence" }));
     await user.click(within(dialog).getByRole("button", { name: "Download" }));
 
-    expect(await screen.findByText("Setup is complete.")).toBeTruthy();
+    expect(await screen.findByText("8 of 8 ready")).toBeTruthy();
     expect(calls(invoke, "download_model")).toEqual([{ id: "enV", licenceAccepted: true }]);
   });
 

@@ -18,12 +18,15 @@ Every file under `fixtures/` has one row, and `node scripts/fixtures.mjs check` 
 | `audio/system_profiler_audio.json` | text | not needed: no recorded voice | none |
 | `ipc/README.md` | text | not needed: no recorded voice | none |
 | `ipc/app_settings.json` | text | not needed: no recorded voice | none |
+| `ipc/corrected_line.json` | text | not needed: no recorded voice | none |
 | `ipc/args/add_note.json` | text | not needed: no recorded voice | none |
 | `ipc/args/cancel_model_download.json` | text | not needed: no recorded voice | none |
+| `ipc/args/correct_line.json` | text | not needed: no recorded voice | none |
 | `ipc/args/download_model.json` | text | not needed: no recorded voice | none |
 | `ipc/args/set_mute.json` | text | not needed: no recorded voice | none |
 | `ipc/args/set_setting.json` | text | not needed: no recorded voice | none |
 | `ipc/args/start_meeting.json` | text | not needed: no recorded voice | none |
+| `ipc/args/revert_line_correction.json` | text | not needed: no recorded voice | none |
 | `ipc/events/banner.json` | text | not needed: no recorded voice | none |
 | `ipc/events/caption.json` | text | not needed: no recorded voice | none |
 | `ipc/events/latency.json` | text | not needed: no recorded voice | none |
@@ -34,6 +37,7 @@ Every file under `fixtures/` has one row, and `node scripts/fixtures.mjs check` 
 | `ipc/ipc_error_invalid_input.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_licence_not_accepted.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_meeting_running.json` | text | not needed: no recorded voice | none |
+| `ipc/ipc_error_model_error.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_no_meeting.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_not_implemented.json` | text | not needed: no recorded voice | none |
 | `ipc/ipc_error_setup_incomplete.json` | text | not needed: no recorded voice | none |
@@ -45,5 +49,10 @@ Every file under `fixtures/` has one row, and `node scripts/fixtures.mjs check` 
 | `ipc/note_list.json` | text | not needed: no recorded voice | none |
 | `ipc/setup_status.json` | text | not needed: no recorded voice | none |
 | `ipc/start_meeting_result.json` | text | not needed: no recorded voice | none |
+| `protocol/recorded/empty_result.json` | text | not needed: no recorded voice | none |
+| `protocol/recorded/late_result.json` | text | not needed: no recorded voice | none |
+| `protocol/recorded/repeated_event_id.json` | text | not needed: no recorded voice | none |
+| `protocol/recorded/replaced_segment.json` | text | not needed: no recorded voice | none |
+| `protocol/recorded/translation_first.json` | text | not needed: no recorded voice | none |
 | `protocol/session_example.jsonl` | text | not needed: no recorded voice | none |
 | `speech/expected.tsv` | text | not needed: no recorded voice | us, in, vn |

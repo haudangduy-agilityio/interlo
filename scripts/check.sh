@@ -182,6 +182,7 @@ run_quick() {
   run_step "gitlab templates self-test" node node --test scripts/check-templates.test.mjs
   run_step "app-check self-test" "" bash scripts/app-check.test.sh
   run_step "dev-models check self-test" "" bash scripts/check-dev-models.test.sh
+  run_step "network-off self-test" "" bash scripts/network-off.test.sh
 }
 
 # The hook tests guard the agent safety net. A failing suite prints its output.

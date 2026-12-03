@@ -214,7 +214,7 @@ describe("the voice banners and the headphones check", () => {
     const step = 'Choose headphones as the sound output of your Mac, then tick "I use headphones".';
     const app = renderApp({
       screen: "live",
-      // No headphones on the default output, so the answer is not pre-filled (D-194).
+      // No headphones on the default output, so the answer is not pre-filled (D-198).
       devices: { phones: "missing" },
       models: sampleModels().map((m) => ({ ...m, state: "ok" as const })),
     });

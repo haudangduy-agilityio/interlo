@@ -26,13 +26,13 @@ test("a missing model blocks Start until it is downloaded, then the meeting runs
   await expect(page.getByText("Finish setup first. Not turned on yet: Models.")).toBeVisible();
 
   await page.getByRole("button", { name: "Open Setup" }).click();
-  await expect(page.getByRole("heading", { name: "Setup" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Set up Interlo" })).toBeVisible();
   await page.getByRole("button", { name: "Download English voice model" }).click();
   const licence = page.getByRole("dialog", { name: "Download English voice" });
   await expect(licence.getByRole("button", { name: "Download" })).toBeDisabled();
   await licence.getByRole("checkbox", { name: "I accept this licence" }).check();
   await licence.getByRole("button", { name: "Download" }).click();
-  await expect(page.getByText("Setup is complete.")).toBeVisible();
+  await expect(page.getByText("8 of 8 ready")).toBeVisible();
 
   await page.getByRole("button", { name: "Live meeting" }).click();
   await liveStart(page).click();

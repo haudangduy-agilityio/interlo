@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
-import { screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
-import { sampleModels } from "../ipc/mockTransport";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { sampleMeetings, sampleModels } from "../ipc/mockTransport";
+import { ClockProvider } from "../shared/clock";
 import { ensureChecked } from "../shared/testing/flows";
+import { createManualClock } from "../shared/testing/manualClock";
+import { TopBarView, type TopBarViewProps } from "./TopBarView";
 import { renderApp, type RenderAppOptions } from "../shared/testing/renderApp";
 
 // M1-51 shell: sidebar (AC-12 to AC-14, AC-32), top bar (AC-15 to AC-19, AC-35, AC-36).
@@ -40,7 +44,7 @@ describe("sidebar (AC-12, AC-32)", () => {
     expect((search as HTMLButtonElement).disabled).toBe(true);
     expect(search.textContent).toContain("⌘K");
     const nav = within(mainNav());
-    for (const label of ["Today", "Live meeting", "Meetings", "Workspace", "Setup"]) {
+    for (const label of ["Home", "Live meeting", "Meetings", "Workspace", "Setup"]) {
       expect(nav.getByRole("button", { name: label }).querySelector("svg")).toBeTruthy();
     }
     expect(within(aside).getByRole("button", { name: "Settings" })).toBeTruthy();
@@ -50,10 +54,10 @@ describe("sidebar (AC-12, AC-32)", () => {
   it("marks the open screen and moves the mark when another entry is pressed", async () => {
     const { user } = renderApp(ready());
     const nav = within(mainNav());
-    expect(nav.getByRole("button", { name: "Today" }).getAttribute("aria-current")).toBe("page");
+    expect(nav.getByRole("button", { name: "Home" }).getAttribute("aria-current")).toBe("page");
     await user.click(nav.getByRole("button", { name: "Meetings" }));
     expect(nav.getByRole("button", { name: "Meetings" }).getAttribute("aria-current")).toBe("page");
-    expect(nav.getByRole("button", { name: "Today" }).hasAttribute("aria-current")).toBe(false);
+    expect(nav.getByRole("button", { name: "Home" }).hasAttribute("aria-current")).toBe(false);
   });
 
   it("keeps Meetings marked while a meeting is open", async () => {
@@ -105,13 +109,215 @@ describe("Setup badge and Local-only card (AC-13, AC-14)", () => {
     expect(meter.hasAttribute("aria-valuenow")).toBe(false);
   });
 
+  // TASK-272 AC-14: the Local-only card names what the meter will show, with no number.
+  it("has a Models RAM caption under the meter and no figure", async () => {
+    renderApp(ready());
+    const meter = await screen.findByRole("meter", { name: "Memory" });
+    const caption = within(sidebar()).getByText("Models RAM");
+    expect(caption.className).toContain("localcard__ram");
+    expect(caption.textContent).toBe("Models RAM");
+    expect(meter.compareDocumentPosition(caption) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(meter.hasAttribute("aria-valuenow")).toBe(false);
+    expect(within(sidebar()).queryByText(/\d+(?:\.\d+)?\s*\/\s*\d+\s*GB/)).toBeNull();
+  });
+
   it("says Meeting running with the live dot while a meeting runs", async () => {
     const { user, emit } = renderApp(ready());
     await user.click(await bar().findByRole("button", { name: "Start meeting" }));
     await fillStartDialog(user);
     await emit("meeting://status", { state: "running" });
-    expect(await within(sidebar()).findByText("Meeting running")).toBeTruthy();
-    expect(sidebar().querySelector(".dot--live")).toBeTruthy();
+    const card = sidebar().querySelector(".localcard") as HTMLElement;
+    expect(await within(card).findByText("Meeting running")).toBeTruthy();
+    expect(card.querySelector(".dot--live")).toBeTruthy();
+    // TASK-280: the wireframe running sub-line.
+    expect(within(card).getByText("Audio stays on this Mac. Network blocked.")).toBeTruthy();
+  });
+});
+
+const navButton = (name: string) => within(mainNav()).getByRole("button", { name });
+const hintOf = (button: HTMLElement) =>
+  document.getElementById(button.getAttribute("aria-describedby") ?? "")?.textContent;
+
+/** Starts a meeting, then returns the way to stop it through the Stop button of the top bar. */
+async function runAndStop(user: User, emit: ReturnType<typeof renderApp>["emit"]) {
+  await user.click(await bar().findByRole("button", { name: "Start meeting" }));
+  await fillStartDialog(user);
+  await emit("meeting://status", { state: "running" });
+  return async () => {
+    await user.click(bar().getByRole("button", { name: "Stop" }));
+  };
+}
+
+// TASK-280 AC-4: the Live item shows a dot while a meeting runs.
+describe("Live item chip (TASK-280 AC-4)", () => {
+  it("has no chip and no description while no meeting runs", async () => {
+    renderApp(ready());
+    await screen.findByText("Everything is ready on this Mac.");
+    const live = navButton("Live meeting");
+    expect(live.querySelector(".chip")).toBeNull();
+    expect(live.hasAttribute("aria-describedby")).toBe(false);
+  });
+
+  it("shows a live chip with a hidden dot and the hidden text Meeting running while it runs", async () => {
+    const { user, emit } = renderApp(ready());
+    await runAndStop(user, emit);
+    const live = await waitFor(() => {
+      const b = navButton("Live meeting");
+      expect(b.querySelector(".chip")).toBeTruthy();
+      return b;
+    });
+    const chip = live.querySelector(".chip") as HTMLElement;
+    expect(chip.className).toContain("chip--live");
+    expect(chip.getAttribute("aria-hidden")).toBe("true");
+    expect(chip.querySelector(".dot--live")).toBeTruthy();
+    expect(chip.textContent).toBe("");
+    expect(hintOf(live)).toBe("Meeting running");
+  });
+
+  it("takes the chip away when the meeting stops", async () => {
+    const { user, emit } = renderApp(ready());
+    const stop = await runAndStop(user, emit);
+    await waitFor(() => expect(navButton("Live meeting").querySelector(".chip")).toBeTruthy());
+    await stop();
+    await waitFor(() => expect(navButton("Live meeting").querySelector(".chip")).toBeNull());
+  });
+});
+
+// TASK-280 AC-5 and AC-6: the Meetings item shows how many meetings the list has.
+describe("Meetings item count (TASK-280 AC-5, AC-6)", () => {
+  const one = sampleMeetings().slice(0, 1);
+
+  it("shows the number of meetings with a hidden text", async () => {
+    renderApp(ready());
+    await waitFor(() => expect(navButton("Meetings").querySelector(".chip")).toBeTruthy());
+    const meetings = navButton("Meetings");
+    const chip = meetings.querySelector(".chip") as HTMLElement;
+    expect(chip.textContent).toBe("4");
+    expect(chip.getAttribute("aria-hidden")).toBe("true");
+    expect(hintOf(meetings)).toBe("4 meetings");
+  });
+
+  it("says 1 meeting for one meeting", async () => {
+    renderApp(ready({ meetings: one }));
+    await waitFor(() => expect(navButton("Meetings").querySelector(".chip")).toBeTruthy());
+    expect(navButton("Meetings").querySelector(".chip")?.textContent).toBe("1");
+    expect(hintOf(navButton("Meetings"))).toBe("1 meeting");
+  });
+
+  it("shows no chip while the first read loads", async () => {
+    renderApp(ready());
+    expect(navButton("Meetings").querySelector(".chip")).toBeNull();
+    await waitFor(() => expect(navButton("Meetings").querySelector(".chip")).toBeTruthy());
+  });
+
+  it("shows no chip and no error at 0 meetings", async () => {
+    renderApp(ready({ meetings: [], screen: "setup" }));
+    await screen.findByText("Everything is ready on this Mac.");
+    expect(navButton("Meetings").querySelector(".chip")).toBeNull();
+    expect(navButton("Meetings").hasAttribute("aria-describedby")).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows no chip and no error when the list command fails", async () => {
+    const { transport } = renderApp(
+      ready({ failing: { list_meetings: "NOT_IMPLEMENTED" }, screen: "setup" }),
+    );
+    await screen.findByText("Everything is ready on this Mac.");
+    await waitFor(() => expect(transport.rejected).toContain("list_meetings"));
+    await act(async () => {});
+    expect(navButton("Meetings").querySelector(".chip")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("reads the list again after a meeting stops and shows the new number", async () => {
+    const { user, emit } = renderApp(ready({ screen: "setup" }));
+    await waitFor(() =>
+      expect(navButton("Meetings").querySelector(".chip")?.textContent).toBe("4"),
+    );
+    const stop = await runAndStop(user, emit);
+    // While the meeting runs the chip keeps the number it had.
+    expect(navButton("Meetings").querySelector(".chip")?.textContent).toBe("4");
+    await stop();
+    await waitFor(() =>
+      expect(navButton("Meetings").querySelector(".chip")?.textContent).toBe("5"),
+    );
+    expect(hintOf(navButton("Meetings"))).toBe("5 meetings");
+  });
+
+  it("reads the list again once per stop, never at a start and never once per second", async () => {
+    const clock = createManualClock(Date.UTC(2026, 10, 16, 9, 0, 0));
+    const { user, emit, transport } = renderApp(ready({ screen: "setup", clock }));
+    const spy = vi.spyOn(transport, "invoke");
+    const reads = () => spy.mock.calls.filter(([cmd]) => cmd === "list_meetings").length;
+    await waitFor(() => expect(navButton("Meetings").querySelector(".chip")).toBeTruthy());
+    const before = reads();
+    const stop = await runAndStop(user, emit);
+    expect(reads()).toBe(before);
+    for (let i = 0; i < 30; i++) act(() => clock.advance(1000));
+    expect(reads()).toBe(before);
+    await stop();
+    await waitFor(() => expect(reads()).toBe(before + 1));
+  });
+
+  it("keeps the old number and shows no error when the read after a stop fails", async () => {
+    const { user, emit, transport } = renderApp(ready({ screen: "setup" }));
+    await waitFor(() =>
+      expect(navButton("Meetings").querySelector(".chip")?.textContent).toBe("4"),
+    );
+    const stop = await runAndStop(user, emit);
+    transport.failCommand("list_meetings", "shell crashed");
+    await stop();
+    await waitFor(() => expect(transport.rejected).toContain("list_meetings"));
+    await act(async () => {});
+    expect(navButton("Meetings").querySelector(".chip")?.textContent).toBe("4");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  /** Holds every later list read until the test releases it. */
+  function holdListReads(transport: ReturnType<typeof renderApp>["transport"]) {
+    const real = transport.invoke;
+    const held: Array<() => Promise<void>> = [];
+    vi.spyOn(transport, "invoke").mockImplementation(
+      <T,>(cmd: string, args?: Record<string, unknown>) => {
+        if (cmd !== "list_meetings") return real<T>(cmd, args);
+        const answer = real<T>(cmd, args);
+        return new Promise<T>((resolve) => {
+          held.push(() => act(async () => resolve(await answer)));
+        });
+      },
+    );
+    return held;
+  }
+
+  const countText = () => navButton("Meetings").querySelector(".chip")?.textContent;
+
+  it("keeps a read that is still pending when the next meeting starts", async () => {
+    const { user, emit, transport } = renderApp(ready({ screen: "setup" }));
+    await waitFor(() => expect(countText()).toBe("4"));
+    const held = holdListReads(transport);
+    const stop = await runAndStop(user, emit);
+    await stop();
+    await waitFor(() => expect(held).toHaveLength(1));
+    await emit("meeting://status", { state: "idle" });
+    await runAndStop(user, emit);
+    await held[0]?.();
+    expect(countText()).toBe("5");
+  });
+
+  it("ignores an older read that answers after a newer one", async () => {
+    const { user, emit, transport } = renderApp(ready({ screen: "setup" }));
+    await waitFor(() => expect(countText()).toBe("4"));
+    const held = holdListReads(transport);
+    for (const reads of [1, 2]) {
+      const stop = await runAndStop(user, emit);
+      await stop();
+      await waitFor(() => expect(held).toHaveLength(reads));
+      await emit("meeting://status", { state: "idle" });
+    }
+    await held[1]?.();
+    expect(countText()).toBe("6");
+    await held[0]?.();
+    expect(countText()).toBe("6");
   });
 });
 
@@ -131,6 +337,22 @@ describe("top bar, idle (AC-15)", () => {
     expect(inBar.getByRole("link", { name: "Compact window" }).getAttribute("href")).toBe(
       "#surface=compact-panel",
     );
+  });
+
+  // TASK-272 AC-13: the theme button of the wireframe is drawn, disabled.
+  it("has a disabled theme button with the sliders icon after the compact window link", async () => {
+    renderApp(ready());
+    const inBar = bar();
+    const theme = inBar.getByRole("button", { name: "Switch light or dark" }) as HTMLButtonElement;
+    expect(theme.disabled).toBe(true);
+    expect(theme.className).toContain("iconbtn");
+    expect(theme.title).toBe("Not available yet");
+    const hint = document.getElementById(theme.getAttribute("aria-describedby") as string);
+    expect(hint?.textContent).toBe("Not available yet");
+    const svg = theme.querySelector("svg");
+    expect(svg?.getAttribute("width")).toBe("17");
+    const compact = inBar.getByRole("link", { name: "Compact window" });
+    expect(compact.compareDocumentPosition(theme) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 });
 
@@ -178,14 +400,14 @@ describe("Start from the top bar (AC-16, AC-17, AC-18, AC-35)", () => {
     const { user } = renderApp(ready());
     await user.click(await bar().findByRole("button", { name: "More start options" }));
     await user.click(screen.getByRole("menuitem", { name: "Review setup" }));
-    expect(await screen.findByRole("heading", { name: "Setup", level: 1 })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Set up Interlo", level: 1 })).toBeTruthy();
   });
 
   it("opens Setup with a toast naming what is not on, and no dialog, when setup is not ready", async () => {
     const { user } = renderApp({ devices: { vmic: "missing" } });
     await screen.findByText("Some setup items are missing.");
     await user.click(bar().getByRole("button", { name: "Start meeting" }));
-    expect(await screen.findByRole("heading", { name: "Setup", level: 1 })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Set up Interlo", level: 1 })).toBeTruthy();
     expect(screen.getByText(/^Finish setup first\. Not turned on yet: .+\.$/)).toBeTruthy();
     expect(screen.queryByRole("dialog")).toBeNull();
     const start = bar().getByRole("button", { name: "Start meeting" }) as HTMLButtonElement;
@@ -215,13 +437,15 @@ describe("top bar, meeting running (AC-19, AC-36)", () => {
     await app.user.click(await bar().findByRole("button", { name: "Start meeting" }));
     await fillStartDialog(app.user);
     await app.emit("meeting://status", { state: "running" });
-    await within(sidebar()).findByText("Meeting running");
+    await within(sidebar().querySelector(".localcard") as HTMLElement).findByText(
+      "Meeting running",
+    );
     return app;
   }
 
-  it("shows the Live chip without a time and a Stop button instead of Start", async () => {
+  it("shows the Live chip and a Stop button instead of Start", async () => {
     await runMeeting();
-    expect(bar().getByText("Live").textContent).not.toMatch(/\d/);
+    expect(bar().getByRole("button", { name: "Live" })).toBeTruthy();
     expect(bar().queryByRole("button", { name: "Start meeting" })).toBeNull();
     expect(bar().getByRole("button", { name: "Stop" })).toBeTruthy();
   });
@@ -257,6 +481,148 @@ describe("top bar, meeting running (AC-19, AC-36)", () => {
     expect(await bar().findByRole("button", { name: "Start meeting" })).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
   });
+});
+
+// TASK-280 AC-7: the Live chip counts the time of the meeting.
+describe("Live chip clock (TASK-280 AC-7)", () => {
+  const START = Date.UTC(2026, 10, 16, 9, 0, 0);
+  const live = () => bar().getByRole("button", { name: "Live" });
+
+  it("reads Live and the elapsed time from the start, every second, with the digits hidden", async () => {
+    const clock = createManualClock(START);
+    const { user, emit } = renderApp(ready({ clock }));
+    await runAndStop(user, emit);
+    expect(live().textContent).toBe("Live · 00:00:00");
+    act(() => clock.advance(5000));
+    expect(live().textContent).toBe("Live · 00:00:05");
+    act(() => clock.advance(3_600_000));
+    expect(live().textContent).toBe("Live · 01:00:05");
+    // The digits are hidden, so the name stays "Live" and nothing is announced each second.
+    expect(live().querySelector(".topbar__clock")?.getAttribute("aria-hidden")).toBe("true");
+    expect(live().textContent).not.toMatch(/paused/i);
+  });
+
+  it("adds paused while the meeting is paused, keeps counting, and takes it away on resume", async () => {
+    const clock = createManualClock(START);
+    const { user, emit } = renderApp(ready({ clock }));
+    await runAndStop(user, emit);
+    await user.click(await screen.findByRole("button", { name: "Pause" }));
+    // jsdom puts no space between the parts of the name; a browser does, for flex items.
+    const paused = await bar().findByRole("button", { name: /^Live ?paused$/ });
+    expect(paused.textContent).toBe("Live · 00:00:00 · paused");
+    act(() => clock.advance(5000));
+    expect(paused.textContent).toBe("Live · 00:00:05 · paused");
+    await user.click(screen.getByRole("button", { name: "Resume" }));
+    expect((await bar().findByRole("button", { name: "Live" })).textContent).toBe(
+      "Live · 00:00:05",
+    );
+  });
+
+  it("does not say paused when only one direction is muted", async () => {
+    const { user, emit } = renderApp(ready({ clock: createManualClock(START) }));
+    await runAndStop(user, emit);
+    await user.click(await screen.findByRole("button", { name: "Mute my voice" }));
+    expect(await screen.findByRole("button", { name: "Unmute my voice" })).toBeTruthy();
+    expect(live().textContent).toBe("Live · 00:00:00");
+  });
+
+  it("releases the clock when the meeting stops", async () => {
+    const clock = createManualClock(START);
+    const { user, emit } = renderApp(ready({ clock, screen: "setup" }));
+    await waitFor(() => expect(navButton("Meetings").querySelector(".chip")).toBeTruthy());
+    const idle = clock.subscribers();
+    const stop = await runAndStop(user, emit);
+    await waitFor(() => expect(clock.subscribers()).toBeGreaterThan(idle));
+    await stop();
+    await bar().findByRole("button", { name: "Start meeting" });
+    expect(clock.subscribers()).toBe(idle);
+  });
+
+  const view = (clock: ReturnType<typeof createManualClock>, over: Partial<TopBarViewProps>) =>
+    render(
+      <ClockProvider clock={clock}>
+        <TopBarView
+          running
+          stopping={false}
+          starting={false}
+          startedAtMs={START}
+          paused={false}
+          backToMeetings={false}
+          onStart={() => {}}
+          onReviewSetup={() => {}}
+          onStop={() => {}}
+          onGoLive={() => {}}
+          onBack={() => {}}
+          {...over}
+        />
+      </ClockProvider>,
+    );
+
+  it("reads Live alone and keeps no clock while the meeting has no start time", () => {
+    const clock = createManualClock(START);
+    view(clock, { startedAtMs: null });
+    expect(screen.getByRole("button", { name: "Live" }).textContent).toBe("Live");
+    expect(clock.subscribers()).toBe(0);
+    cleanup();
+  });
+
+  it("reads 00:00:00 when the start time is ahead of the clock", () => {
+    const clock = createManualClock(START);
+    view(clock, { startedAtMs: START + 5000 });
+    expect(screen.getByRole("button", { name: "Live" }).textContent).toBe("Live · 00:00:00");
+    cleanup();
+  });
+
+  it("lets the hours grow past two digits", () => {
+    const clock = createManualClock(START);
+    view(clock, { startedAtMs: START - 360_000 * 1000 });
+    expect(screen.getByRole("button", { name: "Live" }).textContent).toBe("Live · 100:00:00");
+    cleanup();
+  });
+
+  it("still opens the Live screen when pressed", async () => {
+    const clock = createManualClock(START);
+    const onGoLive = vi.fn();
+    view(clock, { onGoLive });
+    await userEvent.click(screen.getByRole("button", { name: "Live" }));
+    expect(onGoLive).toHaveBeenCalledTimes(1);
+    cleanup();
+  });
+});
+
+// TASK-280 AC-8: the back chip is on the meeting detail page only.
+describe("Back chip (TASK-280 AC-8)", () => {
+  const back = () => bar().queryByRole("button", { name: "Back to Meetings" });
+
+  it("shows on the meeting detail page before the language pair, and opens Meetings", async () => {
+    const { user } = renderApp(ready({ screen: "meetings" }));
+    await user.click(await screen.findByRole("button", { name: "Weekly planning" }));
+    const chip = (await bar().findByRole("button", {
+      name: "Back to Meetings",
+    })) as HTMLButtonElement;
+    expect(chip.className).toContain("chip");
+    expect(chip.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    expect(chip.textContent).toBe("Meetings");
+    const pair = bar().getByRole("button", { name: "Language pair" });
+    expect(chip.compareDocumentPosition(pair) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // Tab reaches it first: it is the first button of the toolbar.
+    expect(bar().getAllByRole("button")[0]).toBe(chip);
+    await user.click(chip);
+    expect(await screen.findByRole("heading", { name: "Meetings", level: 1 })).toBeTruthy();
+    expect(back()).toBeNull();
+    expect(
+      within(mainNav()).getByRole("button", { name: "Meetings" }).getAttribute("aria-current"),
+    ).toBe("page");
+  });
+
+  it.each(["home", "live", "meetings", "workspace", "setup"] as const)(
+    "is absent on the %s screen",
+    async (screenId) => {
+      renderApp(ready({ screen: screenId }));
+      await bar().findByRole("button", { name: "Language pair" });
+      expect(back()).toBeNull();
+    },
+  );
 });
 
 describe("Setup badge follows the Setup screen (AC-13)", () => {

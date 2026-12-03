@@ -18,6 +18,7 @@ import {
   type CaptionEvent,
   type CommandMap,
   type CommandName,
+  type CorrectedLine,
   type EventMap,
   type LatencyEvent,
   type MeetingIdResult,
@@ -140,6 +141,9 @@ const isNote = (v: unknown): v is Note =>
   (v.tag === null || isString(v.tag)) &&
   isNumber(v.createdAtMs);
 
+const isCorrectedLine = (v: unknown): v is CorrectedLine =>
+  isRecord(v) && isString(v.lineId) && isString(v.text) && isNumber(v.createdAtMs);
+
 const isMeetingIdResult = (v: unknown): v is MeetingIdResult =>
   isRecord(v) && isString(v.meetingId);
 
@@ -161,4 +165,6 @@ export const RESULT_GUARDS: {
   set_setting: isNothing,
   list_notes: (v): v is Note[] => isListOf(isNote, v),
   add_note: isNote,
+  correct_line: isCorrectedLine,
+  revert_line_correction: isNothing,
 };

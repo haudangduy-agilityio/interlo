@@ -47,7 +47,22 @@
   Without the variable the test passes with its `SKIP` line and proves nothing.
   A `SKIP` line is not evidence that the real-model test ran.
 - Journal replay: a recorded event file gives the same captions every time
-  (`fixtures/protocol/`).
+  (`fixtures/protocol/`). Recorded sequences of the caption recorder (a late result, a
+  translation before its source, an empty result, a replaced segment, a repeated event
+  id) are in `fixtures/protocol/recorded/`, one JSON file each, with the expected captions.
+- Ten minutes of speech through the whole chain, the journal and the screen events, with
+  the real models and synthetic speech, no microphone and no network (it skips without
+  `INTERLO_MODELS_DIR`; a `SKIP` line is not evidence):
+
+  ```bash
+  cargo test --release --offline -p interlo-desktop --test ten_minutes_real_model --no-run
+  INTERLO_MODELS_DIR="$MODELS_DIR" scripts/network-off.sh cargo test --release --offline -p interlo-desktop --test ten_minutes_real_model -- --nocapture
+  ```
+
+  Build first, outside the sandbox: a cold release build inside it is killed (rustc dies
+  with SIGKILL). The second command then only runs the finished test. It must exit 0 with no `SKIP` line. Each line is on the screen once and in the journal
+  once, and a replay of the journal equals the screen lines. The same check runs at gate
+  speed with a fake chain (`ten_minutes_of_lines_give_each_line_once`).
 - Tauri commands call plain functions; test those functions, not the command
   wrapper.
 - The UI runs against `src/ipc/mockTransport.ts` in unit, interaction and e2e tests.
@@ -63,7 +78,13 @@ The guard tests use a fake transport (`NetworkOff` counts attempts; feature `tes
 scripts/network-off.sh cargo test -p meeting-core --offline --features test-support egress
 ```
 
-The script runs a canary first: it must fail inside the sandbox and succeed outside it. A canary that reaches the network inside the sandbox, one that fails outside it too (an offline Mac), or a sandbox that cannot run a command, is NOT RUN (exit 2), never a pass. M1-08 and M4-03 reuse it. It needs a Mac with `sandbox-exec` and is not part of `scripts/check.sh`.
+Any network attempt inside the script kills the process that makes it with SIGKILL, even when the program would ignore a refused connection; a command run directly through the script exits 137, and a test runner such as `cargo test` reports the dead test process as a failure. A parent that ignores the death of its child (a shell with `|| true`) can still hide it, so the proof holds for commands that report a child's death, like the two commands in this section. The `--release` command in "Real-model tests" above runs the same test in a release build; it has not been run under the kill profile. The proof for the outgoing chain is the real-model chain test run through the script. It must exit 0 with `5 passed; 0 failed; 0 ignored` and no `SKIP real-model test` line. A `SKIP` line is not evidence.
+
+```bash
+INTERLO_MODELS_DIR="$MODELS_DIR" scripts/network-off.sh cargo test --offline -p engine-host --test chain_real_model -- --nocapture
+```
+
+The script runs a canary first: it must fail (or be killed) inside the sandbox and succeed outside it. A canary that reaches the network inside the sandbox, one that fails outside it too (an offline Mac), or a sandbox that cannot run a command, is NOT RUN (exit 2), never a pass. M1-08 and M4-03 reuse it. It needs a Mac with `sandbox-exec`. The script itself is not a step of `scripts/check.sh`, but its self-test (`scripts/network-off.test.sh`, step "network-off self-test") is part of `scripts/check.sh quick`.
 
 ## Updater and driver installer tests
 

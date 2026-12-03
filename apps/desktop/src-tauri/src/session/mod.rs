@@ -4,7 +4,10 @@
 pub mod capture;
 pub mod controller;
 mod engines;
+pub mod feed;
 pub(crate) mod flight;
+#[cfg(test)]
+mod journal_tests;
 pub mod machine;
 pub mod model_check;
 pub mod policy;

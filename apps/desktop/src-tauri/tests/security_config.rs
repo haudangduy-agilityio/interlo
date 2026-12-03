@@ -73,7 +73,7 @@ fn csp_locks_down_base_uri_forms_objects_and_framing() {
 #[test]
 fn every_command_in_the_handler_is_in_the_app_manifest() {
     let handler = handler_commands();
-    assert_eq!(handler.len(), 12, "{handler:?}");
+    assert_eq!(handler.len(), 14, "{handler:?}");
     assert_eq!(handler, manifest_commands());
 }
 

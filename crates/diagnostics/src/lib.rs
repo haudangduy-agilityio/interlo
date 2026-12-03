@@ -28,6 +28,8 @@ pub mod event {
 
 /// Well-known error codes.
 pub mod code {
+    /// A model redirect or request target is outside the pinned host list.
+    pub const NET_01: &str = "NET-01";
     pub const EGRESS_LOCAL_ONLY: &str = "E_EGRESS_LOCAL_ONLY";
     pub const EGRESS_NO_CONSENT: &str = "E_EGRESS_NO_CONSENT";
     /// A download host is not on the allow list of its purpose.

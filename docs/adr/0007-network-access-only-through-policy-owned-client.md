@@ -42,6 +42,10 @@ allows the Accessibility API that quick actions need (E2).
   M1-04.4 and M4-19 write one and move their callers onto the guard. The CI check
   for a crate that opens a socket by another route is still not written (X-16
   part b).
+- M1-04.4 note (2026-11-30): `meeting-core` owns the sole ureq client and builds
+  it through `real_client`. Model downloads receive only the guarded client;
+  each request and body read uses the current policy source, and the pack
+  downloader rechecks every redirect, size and checksum before installing files.
 - Status: `Provider` can no longer
   be built with a free `remote` field: use `Provider::local` or `Provider::remote`.
   A first check exists in `apps/desktop/src-tauri/tests/network_boundary.rs`: it

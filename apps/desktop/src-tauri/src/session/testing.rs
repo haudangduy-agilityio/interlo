@@ -30,6 +30,7 @@ use crate::ipc::{
 };
 use crate::models_dir::ModelFolder;
 use crate::session::capture::{Capture, Microphone, OpenFailed};
+use crate::session::feed::SharedStore;
 use crate::session::machine::{LoadedEngines, Machine};
 use crate::session::model_check::ModelCheck;
 use crate::session::policy::shared_policy;
@@ -171,6 +172,8 @@ struct Probe<'a> {
     devices: Vec<DeviceInfo>,
     permission: MicPermission,
     probes: &'a AtomicUsize,
+    /// Held: the microphone probe stays open.
+    open_for: &'a Gate,
 }
 
 impl ProbeEnv for Probe<'_> {
@@ -183,6 +186,7 @@ impl ProbeEnv for Probe<'_> {
 
     fn probe_microphone(&mut self, _config: &MicConfig) -> MicPermission {
         self.probes.fetch_add(1, Ordering::SeqCst);
+        self.open_for.pass();
         self.permission
     }
 
@@ -713,6 +717,14 @@ pub struct Fake {
     pub asked: Mutex<Vec<bool>>,
     /// How often the setup check opened the microphone.
     pub probes: AtomicUsize,
+    /// Held: a microphone probe of the setup check is open and does not end.
+    pub probe_gate: Gate,
+    /// Held: a probe worker that an earlier check abandoned is still alive.
+    pub worker_gate: Gate,
+    /// The worker does not end inside any limit.
+    pub worker_stuck: AtomicBool,
+    /// The limit of each wait for the probe worker.
+    pub idle_limits: Mutex<Vec<Duration>>,
     /// What goes wrong at the next loads, in order.
     pub next_loads: Mutex<VecDeque<Load>>,
     pub load_gate: Gate,
@@ -754,6 +766,10 @@ impl Fake {
             setup_gate: Gate::default(),
             asked: Mutex::default(),
             probes: AtomicUsize::new(0),
+            probe_gate: Gate::default(),
+            worker_gate: Gate::default(),
+            worker_stuck: AtomicBool::new(false),
+            idle_limits: Mutex::default(),
             next_loads: Mutex::default(),
             load_gate: Gate::default(),
             loads: Mutex::default(),
@@ -819,8 +835,16 @@ impl Machine for FakeMac {
             devices: fake.devices.lock().unwrap().clone(),
             permission: *fake.permission.lock().unwrap(),
             probes: &fake.probes,
+            open_for: &fake.probe_gate,
         };
         fake.setup.answer(&mut probe, &|| waits || running)
+    }
+
+    fn probe_idle(&self, limit: Duration) -> bool {
+        let fake = &self.0;
+        fake.idle_limits.lock().unwrap().push(limit);
+        fake.worker_gate.pass();
+        !fake.worker_stuck.load(Ordering::SeqCst)
     }
 
     fn engines(&self, folder: &Path) -> Result<LoadedEngines, EngineError> {
@@ -1098,7 +1122,20 @@ impl Clock for PlayerClock {
 pub fn session_with(models: ModelCheck) -> Session {
     let machine = FakeMac(Fake::new(Journal::default()));
     let clock = Arc::new(MonotonicClock::default());
-    Session::new(Box::new(machine), models, shared_policy(), clock)
+    Session::new(
+        Box::new(machine),
+        models,
+        shared_policy(),
+        clock,
+        Some(memory_store()),
+    )
+}
+
+/// A database in memory, as the journal of a test meeting.
+pub fn memory_store() -> Arc<Mutex<store::Store>> {
+    Arc::new(Mutex::new(
+        store::Store::open_in_memory().expect("in-memory store"),
+    ))
 }
 
 /// A session with its model folder, its fake computer and its events.
@@ -1108,6 +1145,8 @@ pub struct Rig {
     pub fake: Arc<Fake>,
     pub session: Session,
     pub events: Events,
+    /// The database of the session; none for a rig without one.
+    pub store: SharedStore,
     next_id: AtomicUsize,
 }
 
@@ -1118,6 +1157,15 @@ impl Rig {
 
     /// A rig whose session reads the time from `clock`.
     pub fn timed(clock: Arc<dyn Clock>) -> Self {
+        Self::build(clock, Some(memory_store()))
+    }
+
+    /// A rig whose session writes its journal into `store` (none: no database).
+    pub fn with_store(store: SharedStore) -> Self {
+        Self::build(Arc::new(MonotonicClock::default()), store)
+    }
+
+    fn build(clock: Arc<dyn Clock>, store: SharedStore) -> Self {
         let folder = Folder::new();
         let hashes = Recording::default();
         let models = ModelCheck::launch(
@@ -1132,7 +1180,14 @@ impl Rig {
         Self {
             folder,
             hashes,
-            session: Session::new(Box::new(machine), models, shared_policy(), clock),
+            session: Session::new(
+                Box::new(machine),
+                models,
+                shared_policy(),
+                clock,
+                store.clone(),
+            ),
+            store,
             events: Events::new(journal),
             fake,
             next_id: AtomicUsize::new(1),

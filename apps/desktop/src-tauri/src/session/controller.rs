@@ -9,10 +9,12 @@
 //! gate, so they run without the phase lock.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread;
+use std::time::Duration;
 
 use audio_io::{default_headphones, ListeningOutput};
 use engine_host::live_chain::{
-    Caption, ChainEnd, ChainSink, Clock, Engines, Latency, LiveChain, Translation,
+    Caption, ChainEnd, ChainSink, Clock, Engines, Latency, LiveChain, MonotonicClock, Translation,
     TranslationOutcome,
 };
 use meeting_core::policy::PrivacyPolicy;
@@ -23,21 +25,26 @@ use crate::commands::meeting::{parse_mode, setup_refusal_message};
 use crate::commands::setup::SetupAnswer;
 use crate::commands::start_checks::{failed_checks, refusal, DeviceFacts};
 use crate::events::{
-    BannerEvent, BannerKind, CaptionEvent, LatencyEvent, LatencyTarget, LatencyVoice, RunState,
-    SessionSink, TargetStatus, VoiceEvent, VoiceStatus,
+    BannerEvent, BannerKind, LatencyEvent, LatencyTarget, LatencyVoice, RunState, SessionSink,
+    VoiceEvent, VoiceStatus,
 };
 use crate::ipc::{
-    Direction, ErrorCode, IpcError, IpcResult, MeetingHandle, MeetingMode, SetMuteArgs,
-    SetupStatus, StartMeetingArgs,
+    ErrorCode, IpcError, IpcResult, MeetingHandle, MeetingMode, SetMuteArgs, SetupStatus,
+    StartMeetingArgs,
 };
 use crate::session::capture::{mic_config, Capture, Microphone};
 use crate::session::engines::EngineCache;
+use crate::session::feed::{line_name, wire_ms, CaptionFeed, Ordered, SharedStore, StoreLog};
 use crate::session::machine::Machine;
 use crate::session::model_check::ModelCheck;
 use crate::session::policy::{self, SharedPolicy};
 use crate::session::voice::{self, Lines, PlayerReport, Voice};
 
 const MIC_FAILED: &str = "The microphone could not be opened.";
+/// How long a start waits for a microphone probe worker that an earlier check
+/// abandoned, before it gives up (starting value; the worker drops its stream
+/// at its next 20 ms poll).
+const PROBE_IDLE_LIMIT: Duration = Duration::from_millis(2000);
 const HEADPHONES_FAILED: &str = "The headphone output could not be opened.";
 const HEADPHONES_LOST: &str = "Headphones disconnected. The English voice stopped. \
                                Reconnect them, press Stop, then Start.";
@@ -61,6 +68,8 @@ enum Phase {
         chain: Arc<LiveChain>,
         capture: Box<dyn Capture>,
         voice: Voice,
+        /// The same feed as the one of the session's `Forward`.
+        feed: Arc<CaptionFeed>,
     },
 }
 
@@ -80,6 +89,8 @@ struct Shared {
     engines: EngineCache,
     policy: SharedPolicy,
     clock: Arc<dyn Clock>,
+    /// Where the journal of a meeting is written; none when no database opened.
+    store: SharedStore,
     phase: Mutex<Phase>,
 }
 
@@ -90,11 +101,16 @@ impl Shared {
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// One setup check with the checked model rows. Only a running session
-    /// keeps the check from opening the microphone.
-    fn setup(&self) -> SetupAnswer {
-        let running = || matches!(*self.phase(), Phase::Running { .. });
-        let mut answer = self.machine.setup(&running);
+    /// One setup check with the checked model rows. A session that is running
+    /// keeps the check from opening the microphone, and so does one that is
+    /// starting, except for the check of that start itself (`own`).
+    fn setup(&self, own: bool) -> SetupAnswer {
+        let busy = || match *self.phase() {
+            Phase::Running { .. } => true,
+            Phase::Starting { .. } => !own,
+            Phase::Idle => false,
+        };
+        let mut answer = self.machine.setup(&busy);
         self.models.apply(&mut answer.status);
         answer
     }
@@ -115,9 +131,13 @@ impl Shared {
             chain,
             mut capture,
             voice,
+            feed,
             ..
         } = std::mem::take(&mut *phase)
         {
+            // Queued captions go out before `idle`, and none follows it.
+            feed.flush(events);
+            feed.close();
             // Closes the output: nothing of this session sounds from here on.
             drop(voice);
             capture.stop();
@@ -202,13 +222,20 @@ impl Reservation<'_> {
             microphone.capture.stop();
             return Err(IpcError::no_meeting());
         }
+        let feed = Arc::new(CaptionFeed::new(
+            &self.id,
+            Box::new(StoreLog::new(self.shared.store.clone())),
+            Arc::new(MonotonicClock::default()),
+        ));
         let sink = Forward {
             shared: Arc::downgrade(self.shared),
             id: self.id.clone(),
             events: Arc::clone(&self.events),
+            feed: Arc::clone(&feed),
         };
         let clock = Arc::clone(&self.shared.clock);
         let report = sink.clone();
+        let flusher = sink.clone();
         let chain = LiveChain::start(
             microphone.source,
             engines,
@@ -217,6 +244,7 @@ impl Reservation<'_> {
         );
         let running = chain.ok().and_then(|chain| {
             let voice = voice::start(headphones, clock, report).ok()?;
+            flusher.spawn_flusher().ok()?;
             Some((Arc::new(chain), voice))
         });
         match running {
@@ -226,6 +254,7 @@ impl Reservation<'_> {
                     chain,
                     capture: microphone.capture,
                     voice,
+                    feed,
                 };
                 policy::record(&self.shared.policy, SessionStatus::Running);
                 self.events.emit_status(RunState::Running);
@@ -235,8 +264,9 @@ impl Reservation<'_> {
             }
             None => {
                 drop(phase);
+                feed.close();
                 microphone.capture.stop();
-                // The chain and the voice only fail when a thread cannot start.
+                // The chain, the voice and the flusher only fail when a thread cannot start.
                 Err(self.refuse(start_failed(PROCESSING_STOPPED)))
             }
         }
@@ -256,33 +286,19 @@ struct Forward {
     shared: Weak<Shared>,
     id: String,
     events: Arc<dyn SessionSink>,
+    feed: Arc<CaptionFeed>,
 }
 
 impl Forward {
-    fn caption_event(
-        line_id: u64,
-        source: String,
-        delay_ms: u64,
-        target: String,
-        target_status: TargetStatus,
-        target_delay_ms: Option<u64>,
-    ) -> CaptionEvent {
-        CaptionEvent {
-            line_id: line_name(line_id),
-            direction: Direction::Out,
-            is_final: true,
-            source,
-            target,
-            target_status,
-            target_delay_ms: target_delay_ms.map(wire_ms),
-            delay_ms: wire_ms(delay_ms),
-        }
-    }
-
     /// Run `act` under the phase lock while this session is the running one.
-    fn while_running(&self, act: impl FnOnce(&Arc<LiveChain>, &mut Voice, &dyn SessionSink)) {
+    /// Every event that `act` sends through `events` except a caption leaves
+    /// after the captions that wait in the feed. Says whether `act` ran.
+    fn while_running(
+        &self,
+        act: impl FnOnce(&Arc<LiveChain>, &mut Voice, &dyn SessionSink),
+    ) -> bool {
         let Some(shared) = self.shared.upgrade() else {
-            return;
+            return false;
         };
         let mut phase = shared.phase();
         if let Phase::Running {
@@ -290,14 +306,35 @@ impl Forward {
         } = &mut *phase
         {
             if *id == self.id {
-                act(chain, voice, self.events.as_ref());
+                let ordered = Ordered::new(&self.feed, self.events.as_ref());
+                act(chain, voice, &ordered);
+                return true;
             }
         }
+        false
     }
 
     /// Run `send` while this session is the running one.
-    fn while_current(&self, send: impl FnOnce(&dyn SessionSink)) {
-        self.while_running(|_, _, events| send(events));
+    fn while_current(&self, send: impl FnOnce(&dyn SessionSink)) -> bool {
+        self.while_running(|_, _, events| send(events))
+    }
+
+    /// The thread that sends a batch when its window ends. It leaves when the
+    /// feed closes or the session is no longer the running one.
+    fn spawn_flusher(self) -> std::io::Result<()> {
+        thread::Builder::new()
+            .name("caption-flush".to_string())
+            .spawn(move || {
+                while self.feed.wait_due() {
+                    let sent = self.while_current(|_| {
+                        self.feed.flush_due(self.events.as_ref());
+                    });
+                    if !sent {
+                        break;
+                    }
+                }
+            })
+            .map(drop)
     }
 
     fn warn(events: &dyn SessionSink, message: &str) {
@@ -383,16 +420,7 @@ impl PlayerReport for Forward {
 
 impl ChainSink for Forward {
     fn caption(&mut self, caption: Caption) {
-        self.while_current(|events| {
-            events.emit_caption(Self::caption_event(
-                caption.line_id,
-                caption.text,
-                caption.delay_ms,
-                String::new(),
-                TargetStatus::Pending,
-                None,
-            ));
-        });
+        self.while_current(|_| self.feed.caption(&caption, self.events.as_ref()));
     }
 
     fn latency(&mut self, latency: Latency) {
@@ -414,24 +442,11 @@ impl ChainSink for Forward {
 
     fn translation(&mut self, translation: Translation) {
         self.while_running(|_, voice, events| {
-            let (target, status, delay) = match translation.outcome {
-                TranslationOutcome::Done { text, delay_ms } => {
-                    (text, TargetStatus::Done, Some(delay_ms))
-                }
-                TranslationOutcome::Failed => (String::new(), TargetStatus::Failed, None),
-                TranslationOutcome::Empty => (String::new(), TargetStatus::None, None),
-            };
-            events.emit_caption(Self::caption_event(
-                translation.line_id,
-                translation.source_text,
-                translation.source_delay_ms,
-                target,
-                status,
-                delay,
-            ));
-            // Under the same lock, so the English text of a line is on the
-            // screen before its voice state.
-            if status == TargetStatus::Done {
+            self.feed.translation(&translation, self.events.as_ref());
+            // Under the same lock, and `events` sends the queued captions first,
+            // so the English text of a line is on the screen before its voice
+            // state.
+            if matches!(translation.outcome, TranslationOutcome::Done { .. }) {
                 for &state in voice.lines.translated(translation.line_id) {
                     events.emit_voice(voice_event(translation.line_id, state, None));
                 }
@@ -484,6 +499,7 @@ impl Session {
         models: ModelCheck,
         policy: SharedPolicy,
         clock: Arc<dyn Clock>,
+        store: SharedStore,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -492,6 +508,7 @@ impl Session {
                 engines: EngineCache::default(),
                 policy,
                 clock,
+                store,
                 phase: Mutex::default(),
             }),
         }
@@ -505,7 +522,7 @@ impl Session {
     /// The setup status of this machine, with the model rows of the model check.
     /// Blocks while the launch check or the device probe runs.
     pub fn check_setup(&self) -> SetupStatus {
-        self.shared.setup().status
+        self.shared.setup(false).status
     }
 
     /// The privacy policy as it is now.
@@ -530,10 +547,10 @@ impl Session {
         }
         let mut start = self.reserve(meeting_id, events)?;
 
-        let mut answer = self.shared.setup();
+        let mut answer = self.shared.setup(true);
         if answer.waited {
             // The answer of a check that skipped the microphone is too old.
-            answer = self.shared.setup();
+            answer = self.shared.setup(true);
         }
         start.check()?;
         if !answer.status.can_start {
@@ -552,6 +569,12 @@ impl Session {
             .engines
             .load(&shared.models, shared.machine.as_ref(), &shared.policy)
             .map_err(|why| start.refuse(start_failed(why.message())))?;
+        start.check()?;
+        // A worker of an abandoned check may still hold the microphone. This
+        // wait holds no lock, so `stop_meeting` is answered while it runs.
+        if !shared.machine.probe_idle(PROBE_IDLE_LIMIT) {
+            return Err(start.refuse(start_failed(MIC_FAILED)));
+        }
         start.check()?;
         let mut microphone = mic_config(&answer.devices)
             .and_then(|config| shared.machine.open_microphone(config).ok())
@@ -594,8 +617,12 @@ impl Session {
                 chain,
                 mut capture,
                 voice,
+                feed,
             } => {
                 policy::record(&self.shared.policy, SessionStatus::Stopping);
+                // Queued captions go out before `idle`, and none follows it.
+                feed.flush(events);
+                feed.close();
                 // First, so that no waiting speech is recognized while the
                 // microphone closes.
                 chain.cancel();
@@ -635,11 +662,6 @@ fn start_failed(message: &str) -> IpcError {
     IpcError::new(ErrorCode::StartFailed, message)
 }
 
-/// The id of a caption line, as every event of that line carries it.
-fn line_name(line: u64) -> String {
-    format!("line-{line}")
-}
-
 fn voice_event(line: u64, status: VoiceStatus, delay_ms: Option<u64>) -> VoiceEvent {
     VoiceEvent {
         line_id: line_name(line),
@@ -648,16 +670,23 @@ fn voice_event(line: u64, status: VoiceStatus, delay_ms: Option<u64>) -> VoiceEv
     }
 }
 
-/// Milliseconds as the events carry them.
-fn wire_ms(milliseconds: u64) -> u32 {
-    u32::try_from(milliseconds).unwrap_or(u32::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::testing::{until, ReleaseOnDrop, Rig, VoiceScript, SENTENCE_SAMPLES};
+    use crate::events::TargetStatus;
+    use crate::session::testing::{
+        memory_store, until, ReleaseOnDrop, Rig, VoiceScript, SENTENCE_SAMPLES,
+    };
     use std::thread;
+
+    /// A feed that no session holds: it writes no journal.
+    fn idle_feed(id: &str) -> Arc<CaptionFeed> {
+        Arc::new(CaptionFeed::new(
+            id,
+            Box::new(StoreLog::new(None)),
+            Arc::new(MonotonicClock::default()),
+        ))
+    }
 
     #[test]
     fn an_event_goes_out_only_while_its_session_runs() {
@@ -667,6 +696,7 @@ mod tests {
                 shared: Arc::downgrade(&rig.session.shared),
                 id: id.to_string(),
                 events: Arc::new(rig.events.clone()),
+                feed: idle_feed(id),
             };
             sink.recognition_failed();
         };
@@ -687,6 +717,100 @@ mod tests {
         assert_eq!(warnings(), 0, "of another session");
         warn("m1");
         assert_eq!(warnings(), 1, "of the running session");
+    }
+
+    #[test]
+    fn stop_sends_the_queued_captions_before_idle_and_nothing_follows() {
+        let rig = Rig::new();
+        rig.start().unwrap();
+        let feed = match &*rig.session.shared.phase() {
+            Phase::Running { feed, .. } => Arc::clone(feed),
+            _ => panic!("the session does not run"),
+        };
+        // Queued in a window of 50 ms: only the stop can send it before `idle`.
+        feed.caption(
+            &Caption {
+                line_id: 9_001,
+                text: "queued".to_string(),
+                delay_ms: 0,
+            },
+            &rig.events,
+        );
+        assert!(rig.events.captions().is_empty());
+        rig.stop().unwrap();
+
+        let kinds: Vec<&str> = rig
+            .events
+            .all()
+            .iter()
+            .map(|sent| match sent {
+                crate::session::testing::Sent::Caption(_) => "caption",
+                crate::session::testing::Sent::Status(RunState::Idle) => "idle",
+                _ => "other",
+            })
+            .collect();
+        let caption = kinds.iter().position(|k| *k == "caption").unwrap();
+        let idle = kinds.iter().position(|k| *k == "idle").unwrap();
+        assert!(caption < idle, "{kinds:?}");
+        assert_eq!(
+            kinds.last(),
+            Some(&"idle"),
+            "nothing follows the stop: {kinds:?}"
+        );
+
+        let mut old = Forward {
+            shared: Arc::downgrade(&rig.session.shared),
+            id: "m1".to_string(),
+            events: Arc::new(rig.events.clone()),
+            feed,
+        };
+        let before = rig.events.all();
+        old.caption(Caption {
+            line_id: 9_002,
+            text: "late".to_string(),
+            delay_ms: 0,
+        });
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(rig.events.all(), before);
+    }
+
+    #[test]
+    fn a_chain_result_after_stop_writes_no_journal_row() {
+        let store = memory_store();
+        let rig = Rig::with_store(Some(Arc::clone(&store)));
+        rig.start().unwrap();
+        let feed = match &*rig.session.shared.phase() {
+            Phase::Running { feed, .. } => Arc::clone(feed),
+            _ => panic!("the session does not run"),
+        };
+        let mut old = Forward {
+            shared: Arc::downgrade(&rig.session.shared),
+            id: "m1".to_string(),
+            events: Arc::new(rig.events.clone()),
+            feed,
+        };
+        let line = |line_id| Caption {
+            line_id,
+            text: "một câu".to_string(),
+            delay_ms: 0,
+        };
+        let rows = || store.lock().unwrap().journal().load("m1").unwrap().len();
+        old.caption(line(9_001));
+        assert_eq!(rows(), 1, "a running session journals its line");
+        rig.stop().unwrap();
+        let before = rig.events.all();
+
+        old.caption(line(9_002));
+        // The line is known and has no translation yet: only the stop rules it out.
+        old.translation(Translation {
+            line_id: 9_001,
+            source_text: "một câu".to_string(),
+            source_delay_ms: 0,
+            outcome: TranslationOutcome::Failed,
+        });
+
+        assert_eq!(rows(), 1, "no row after the stop");
+        assert_eq!(rig.events.all(), before, "and no event");
     }
 
     /// The lines with an English text, in the order they got it.
@@ -739,6 +863,7 @@ mod tests {
             shared: Arc::downgrade(&rig.session.shared),
             id: "m1".to_string(),
             events: Arc::new(rig.events.clone()),
+            feed: idle_feed("m1"),
         };
         let line: u64 = new_line.strip_prefix("line-").unwrap().parse().unwrap();
         let before = rig.events.all();

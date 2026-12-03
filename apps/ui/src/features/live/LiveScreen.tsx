@@ -49,7 +49,7 @@ export function LiveScreen() {
     };
   }, [setupBlocked, settingsOpen, client, clearStartFailure]);
 
-  // The headphones answer is pre-filled from a fresh setup check (D-194). When the check cannot
+  // The headphones answer is pre-filled from a fresh setup check (D-198). When the check cannot
   // run, the box stays empty: the owner confirms it by hand, which is the safe side.
   const openStartPanel = async () => {
     let detected = false;

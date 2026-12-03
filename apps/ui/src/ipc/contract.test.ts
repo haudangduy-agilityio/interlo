@@ -24,6 +24,7 @@ import {
   type AppSettings,
   type BannerEvent,
   type CaptionEvent,
+  type CorrectedLine,
   type IpcError,
   type LatencyEvent,
   type MeetingIdResult,
@@ -105,6 +106,10 @@ const NOTE = { id: true, text: true, tag: true, createdAtMs: true } satisfies Re
   keyof Note,
   true
 >;
+const CORRECTED_LINE = { lineId: true, text: true, createdAtMs: true } satisfies Record<
+  keyof CorrectedLine,
+  true
+>;
 // `details` is optional: only the START_CHECK_FAILED fixture carries it.
 const IPC_ERROR = { code: true, message: true, details: true } satisfies Record<
   keyof IpcError,
@@ -174,6 +179,7 @@ describe("IPC contract fixtures: fields", () => {
     expect(keysOf(fixture("app_settings.json"))).toEqual(fields(APP_SETTINGS));
     expect(keysOf(fixture("note.json"))).toEqual(fields(NOTE));
     expect(keysOf(fixture("start_meeting_result.json"))).toEqual(fields(MEETING_ID));
+    expect(keysOf(fixture("corrected_line.json"))).toEqual(fields(CORRECTED_LINE));
   });
 
   it("event fixtures have the contract fields", () => {
@@ -187,6 +193,8 @@ describe("IPC contract fixtures: fields", () => {
 
   it("argument fixtures have the wire names of each command", () => {
     expect(keysOf(fixture("args/add_note.json"))).toEqual(["tag", "text"]);
+    expect(keysOf(fixture("args/correct_line.json"))).toEqual(["lineId", "meetingId", "text"]);
+    expect(keysOf(fixture("args/revert_line_correction.json"))).toEqual(["lineId", "meetingId"]);
     expect(keysOf(fixture("args/download_model.json"))).toEqual(["id", "licenceAccepted"]);
     expect(keysOf(fixture("args/cancel_model_download.json"))).toEqual(["id"]);
     expect(keysOf(fixture("args/set_mute.json"))).toEqual(["direction", "muted"]);
@@ -318,6 +326,15 @@ describe("IPC contract fixtures: errors", () => {
     expectKnown("check id", details, START_CHECK_IDS);
     expect(details).toEqual(START_CHECK_IDS.filter((id) => details.includes(id)));
     expect(String(error.message)).toMatch(/^Confirm before starting: .+\.$/);
+  });
+
+  it("the model download error fixture is returned by the mock transport", async () => {
+    const expected = fixture("ipc_error_model_error.json") as IpcError;
+    const transport = createMockTransport({ modelDownloadError: expected as IpcError });
+    const client = createClient(transport);
+    await expect(client.downloadModel({ id: "sr", licenceAccepted: true })).rejects.toEqual(
+      expected,
+    );
   });
 
   it("the setup-incomplete error uses the start-gate wording", () => {

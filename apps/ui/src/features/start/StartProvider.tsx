@@ -63,7 +63,7 @@ export function StartProvider({ children }: { children: ReactNode }) {
       };
       if (showSession()) return;
       // A fresh check at every Start: the cached one can be old, and the headphones answer is
-      // pre-filled from it (D-194), so a pair unplugged since then must not stay ticked.
+      // pre-filled from it (D-198), so a pair unplugged since then must not stay ticked.
       let status: SetupStatus;
       try {
         // Not `refresh()`: a failed check there replaces the last good result that the sidebar

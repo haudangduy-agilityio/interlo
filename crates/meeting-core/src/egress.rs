@@ -23,16 +23,28 @@
 //! let _ = make::<meeting_core::egress::Permit>();
 //! ```
 //!
-//! ```compile_fail,E0061
-//! // A transport can not be called without a permit.
-//! use meeting_core::egress::{Permit, Transport, TransportError, TransportResponse};
+//! ```compile_fail,E0050
+//! // The Transport signature requires the guard's permit; an impl and call without one do not compile.
+//! use meeting_core::egress::{Transport, TransportError, TransportResponse};
 //! struct Silent;
 //! impl Transport for Silent {
-//!     fn get(&self, _: &Permit, _: &str) -> Result<TransportResponse, TransportError> {
+//!     fn get(&self, _: &str) -> Result<TransportResponse, TransportError> {
 //!         Err(TransportError::Unreachable)
 //!     }
 //! }
 //! let _ = Silent.get("https://models.example.com/a.bin");
+//! ```
+//!
+//! ```compile_fail,E0050
+//! // The HttpFetch signature requires the guard's permit; an impl and call without one do not compile.
+//! use meeting_core::egress::{FetchError, FetchRequest, FetchedResponse, HttpFetch};
+//! struct Direct;
+//! impl HttpFetch for Direct {
+//!     fn get(&self, _: &FetchRequest) -> Result<FetchedResponse, FetchError> {
+//!         unreachable!()
+//!     }
+//! }
+//! let _ = Direct.get(&FetchRequest { url: String::new(), lookup_timeout_secs: 10, connect_timeout_secs: 10, read_timeout_secs: 30 });
 //! ```
 //!
 //! The policy is passed by reference at every call. The app keeps one
@@ -41,8 +53,36 @@
 
 use crate::policy::{EgressDenied, PrivacyPolicy, Provider};
 use crate::protocol::DataKind;
-use diagnostics::{code, event, LogEvent};
+use diagnostics::{code, event};
+pub use diagnostics::{export_json_lines, LogEvent};
+use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
+
+const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+mod ureq_client;
+
+/// Build the real guarded model-download client. The policy argument makes the
+/// caller hold the gate's policy; each request is checked against the policy
+/// source supplied to [`GuardedClient::fetch`].
+///
+/// ```compile_fail,E0061
+/// use meeting_core::egress::{real_client, EgressLog, LogEvent};
+/// struct Silent;
+/// impl EgressLog for Silent {
+///     fn record(&self, _: LogEvent) {}
+/// }
+/// // A valid log and no policy: the only error is the missing argument.
+/// let _client = real_client(Silent);
+/// ```
+pub fn real_client<L: EgressLog>(
+    policy: &PrivacyPolicy,
+    log: L,
+) -> GuardedClient<impl HttpFetch, L> {
+    let _gate_policy = policy;
+    GuardedClient::new(ureq_client::UreqFetch::new(), log)
+}
 
 /// What a request is for. The purpose picks the rule that the policy applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,24 +149,22 @@ pub enum TransportError {
     Failed,
 }
 
-/// What `GuardedClient` calls to touch a network for a request of any purpose;
-/// tests use `FakeTransport` or `NetworkOff`. Starting shape: one GET (A-5 of
-/// the M1-12 SPEC). The model downloader (M1-04) reads a large body in chunks
-/// and so uses `HttpFetch` below; M1-04.4 decides whether the two seams merge.
-///
-/// One call is one request to one url. An implementation must not follow a
-/// redirect: it returns the answer, and the caller sends the next hop through
-/// the guard again (ADR 0021), so every hop is checked.
+/// The request interface used by `GuardedClient` for whole-response requests.
+/// One call is one request to one URL. Implementations do not follow redirects:
+/// the caller sends each next hop through the guard again, so every hop is
+/// checked.
 pub trait Transport {
     fn get(&self, permit: &Permit, url: &str) -> Result<TransportResponse, TransportError>;
 }
 
-/// One request of the model downloader (M1-04). The downloader fills it from the
-/// compiled-in table only: the webview never supplies a url. It carries no
+/// One request of the model downloader. The downloader fills it from the
+/// compiled-in table only: the webview never supplies a URL. It carries no
 /// cookie, no credential and no body, so there is no field for them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchRequest {
     pub url: String,
+    /// Maximum time allowed for DNS name lookup.
+    pub lookup_timeout_secs: u64,
     /// Seconds from the start of the request until the secure connection is open.
     pub connect_timeout_secs: u64,
     /// Seconds allowed between two received chunks.
@@ -135,10 +173,21 @@ pub struct FetchRequest {
 
 /// The answer to one request. The caller reads `body` in chunks it chooses and
 /// follows a redirect itself, after it checked `location` with the policy.
-pub struct FetchResponse {
+pub struct FetchResponse<'a> {
     pub status: u16,
     /// The `Location` header of a redirect answer.
     pub location: Option<String>,
+    /// Content-Encoding response header, if present.
+    pub content_encoding: Option<String>,
+    pub body: Box<dyn std::io::Read + 'a>,
+}
+
+/// An owned response produced on a fetch worker. Unlike [`FetchResponse`], it
+/// has no policy guard and can cross the worker channel.
+pub struct FetchedResponse {
+    pub status: u16,
+    pub location: Option<String>,
+    pub content_encoding: Option<String>,
     pub body: Box<dyn std::io::Read + Send>,
 }
 
@@ -151,16 +200,18 @@ pub enum FetchError {
     Timeout,
 }
 
-/// The fetch the model downloader uses: a streaming GET with timeouts, next to
-/// the whole-body `Transport` that `GuardedClient` calls. The real client
-/// (M1-04.4) is built from a `&PrivacyPolicy` and lives in this crate; tests use
-/// a scripted fake. One call is one request to one url, and an implementation
-/// must not follow a redirect (same rule as `Transport`). A caller reaches it
-/// only through the egress checks (https, no meeting session, the policy): M1-04.4
-/// must not hand a real client to code that can skip them. This is the starting
-/// shape; M1-04.4 may extend it.
-pub trait HttpFetch {
-    fn get(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError>;
+/// The streaming GET interface used by the model downloader. One call is one
+/// request to one URL; implementations do not follow redirects, and the caller
+/// sends each next hop through the guard again. `real_client` requires a
+/// reference to the gate's policy and an egress log when constructing the
+/// production implementation; each fetch authorizes against the policy source
+/// passed to [`GuardedClient::fetch`], not a constructor-time snapshot. Callers
+/// reach this interface only through the egress guard, which requires HTTPS,
+/// refuses requests during an active meeting, and checks the purpose-specific
+/// host policy before a request and before each body read.
+pub trait HttpFetch: Send + Sync + 'static {
+    /// Send one request only after the egress guard issues `permit`.
+    fn get(&self, permit: &Permit, request: &FetchRequest) -> Result<FetchedResponse, FetchError>;
 }
 
 /// Receives the log event of each refusal.
@@ -181,15 +232,24 @@ pub enum GuardError {
 }
 
 pub struct GuardedClient<T, L> {
-    transport: T,
+    transport: Arc<T>,
     log: L,
+    #[cfg(test)]
+    before_send: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl<T, L> GuardedClient<T, L> {
+    pub fn new(transport: T, log: L) -> Self {
+        Self {
+            transport: Arc::new(transport),
+            log,
+            #[cfg(test)]
+            before_send: None,
+        }
+    }
 }
 
 impl<T: Transport, L: EgressLog> GuardedClient<T, L> {
-    pub fn new(transport: T, log: L) -> Self {
-        Self { transport, log }
-    }
-
     /// Send one GET if the policy allows it. `policy` is read at every call,
     /// so a change of the policy takes effect at the next request.
     pub fn get(
@@ -208,6 +268,170 @@ impl<T: Transport, L: EgressLog> GuardedClient<T, L> {
         self.transport
             .get(&Permit(()), &request.url)
             .map_err(GuardError::Transport)
+    }
+}
+
+impl<T: HttpFetch, L: EgressLog> GuardedClient<T, L> {
+    /// Fetch a model resource using the current policy source.
+    ///
+    /// Send one model request through the current policy. The policy source is
+    /// sampled before the request and before every body read. An off-list host
+    /// emits exactly one `NET-01` egress event; malformed plain-http urls do not.
+    pub fn fetch<'a, F>(
+        &'a self,
+        policy_source: F,
+        cancelled: &dyn Fn() -> bool,
+        url: &str,
+    ) -> Result<FetchResponse<'a>, GuardFetchError>
+    where
+        F: Fn() -> PrivacyPolicy + 'a,
+    {
+        let policy = policy_source();
+        let request = Request::new(Purpose::ModelDownload, url);
+        match admit(&policy, &request) {
+            Ok(()) => {}
+            Err(Refusal::BadUrl) => return Err(GuardFetchError::NotHttps),
+            Err(Refusal::Denied(EgressDenied::MeetingRunning)) => {
+                return Err(fetch_stop(cancelled, &policy_source)
+                    .unwrap_or(GuardFetchError::MeetingRunning));
+            }
+            Err(Refusal::Denied(EgressDenied::ModelHostNotAllowed(_))) => {
+                self.log
+                    .record(LogEvent::new(event::EGRESS_BLOCKED).with_code(code::NET_01));
+                return Err(GuardFetchError::HostNotAllowed);
+            }
+            Err(_) => return Err(GuardFetchError::HostNotAllowed),
+        }
+        if let Some(stop) = fetch_stop(cancelled, &policy_source) {
+            return Err(stop);
+        }
+        let transport = Arc::clone(&self.transport);
+        let request = FetchRequest {
+            url: url.to_string(),
+            lookup_timeout_secs: 10,
+            connect_timeout_secs: 10,
+            read_timeout_secs: 30,
+        };
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_abandoned = Arc::clone(&abandoned);
+        #[cfg(test)]
+        let before_send = self.before_send.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(before_send) = before_send {
+                    before_send();
+                }
+                // A request admitted before abandonment counts as sent before the stop.
+                if worker_abandoned.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let result = transport.get(&Permit(()), &request);
+                // A stopped caller has dropped the receiver: the late answer, an error
+                // included, is discarded on purpose. The stop is what the caller reports,
+                // and the request ends within its own time limits.
+                let _ = sender.send(result);
+            })
+            .map_err(|_| GuardFetchError::Transport(FetchError::Connection))?;
+        let response = loop {
+            let received = receiver.recv_timeout(FETCH_POLL_INTERVAL);
+            if let Some(stop) = fetch_stop(cancelled, &policy_source) {
+                abandoned.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(stop);
+            }
+            match received {
+                Ok(result) => break result.map_err(GuardFetchError::Transport)?,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(GuardFetchError::Transport(FetchError::Connection));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
+        Ok(FetchResponse {
+            status: response.status,
+            location: response.location,
+            content_encoding: response.content_encoding,
+            body: Box::new(GuardedBody {
+                inner: response.body,
+                policy_source: Box::new(policy_source),
+                url: url.to_string(),
+                log: &self.log,
+                stopped: None,
+            }),
+        })
+    }
+}
+
+fn fetch_stop<F>(cancelled: &dyn Fn() -> bool, policy_source: &F) -> Option<GuardFetchError>
+where
+    F: Fn() -> PrivacyPolicy + ?Sized,
+{
+    if cancelled() {
+        Some(GuardFetchError::Cancelled)
+    } else if policy_source().is_session_active() {
+        Some(GuardFetchError::MeetingRunning)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum GuardFetchError {
+    #[error("the host is not allowed")]
+    HostNotAllowed,
+    #[error("the link does not use https")]
+    NotHttps,
+    #[error("a meeting is running")]
+    MeetingRunning,
+    #[error("the download was cancelled")]
+    Cancelled,
+    #[error("{0}")]
+    Transport(FetchError),
+}
+
+struct GuardedBody<'a, L> {
+    inner: Box<dyn std::io::Read + 'a>,
+    policy_source: Box<dyn Fn() -> PrivacyPolicy + 'a>,
+    url: String,
+    log: &'a L,
+    stopped: Option<(std::io::ErrorKind, &'static str)>,
+}
+
+impl<L: EgressLog> std::io::Read for GuardedBody<'_, L> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some((kind, reason)) = self.stopped {
+            return Err(std::io::Error::new(kind, reason));
+        }
+        let policy = (self.policy_source)();
+        let request = Request::new(Purpose::ModelDownload, self.url.clone());
+        if let Err(refusal) = admit(&policy, &request) {
+            let (kind, reason) = match refusal {
+                Refusal::BadUrl => (
+                    std::io::ErrorKind::InvalidInput,
+                    "the link does not use https",
+                ),
+                Refusal::Denied(EgressDenied::MeetingRunning) => (
+                    std::io::ErrorKind::ConnectionAborted,
+                    "a meeting is running",
+                ),
+                Refusal::Denied(EgressDenied::ModelHostNotAllowed(_)) => {
+                    self.log
+                        .record(LogEvent::new(event::EGRESS_BLOCKED).with_code(code::NET_01));
+                    (
+                        std::io::ErrorKind::PermissionDenied,
+                        "the host is not allowed",
+                    )
+                }
+                _ => (
+                    std::io::ErrorKind::PermissionDenied,
+                    "the host is not allowed",
+                ),
+            };
+            self.stopped = Some((kind, reason));
+            return Err(std::io::Error::new(kind, reason));
+        }
+        self.inner.read(buf)
     }
 }
 
@@ -390,9 +614,52 @@ mod tests {
     use super::test_support::{FakeTransport, NetworkOff, RecordingLog};
     use super::*;
     use crate::protocol::SessionStatus;
+    use std::io::Read;
 
     const MODEL_URL: &str = "https://models.example.com/a.bin";
     const DRIVER_URL: &str = "https://drivers.example.com/d.pkg";
+
+    #[derive(Clone)]
+    struct FakeFetch {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl FakeFetch {
+        fn new() -> Self {
+            Self {
+                calls: Default::default(),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl HttpFetch for FakeFetch {
+        fn get(
+            &self,
+            _permit: &Permit,
+            request: &FetchRequest,
+        ) -> Result<FetchedResponse, FetchError> {
+            self.calls.lock().unwrap().push(request.url.clone());
+            Ok(FetchedResponse {
+                status: 200,
+                location: None,
+                content_encoding: None,
+                body: Box::new(std::io::Cursor::new(b"body".to_vec())),
+            })
+        }
+    }
+
+    impl Transport for FakeFetch {
+        fn get(&self, _permit: &Permit, _url: &str) -> Result<TransportResponse, TransportError> {
+            Ok(TransportResponse {
+                status: 200,
+                body: vec![],
+            })
+        }
+    }
 
     fn remote() -> Provider {
         Provider::remote("p")
@@ -417,6 +684,259 @@ mod tests {
             transport,
             log,
         )
+    }
+
+    fn fetch_rig() -> (
+        GuardedClient<FakeFetch, RecordingLog>,
+        FakeFetch,
+        RecordingLog,
+    ) {
+        let fetch = FakeFetch::new();
+        let log = RecordingLog::new();
+        (GuardedClient::new(fetch.clone(), log.clone()), fetch, log)
+    }
+
+    struct BlockingFetch {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl HttpFetch for BlockingFetch {
+        fn get(&self, _: &Permit, _: &FetchRequest) -> Result<FetchedResponse, FetchError> {
+            let _ = self.entered.send(());
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            Err(FetchError::Connection)
+        }
+    }
+
+    #[test]
+    fn a_stop_before_the_worker_sends_means_no_request() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::{self, RecvTimeoutError};
+
+        struct ObservedFetch(mpsc::Sender<()>);
+        impl HttpFetch for ObservedFetch {
+            fn get(&self, _: &Permit, _: &FetchRequest) -> Result<FetchedResponse, FetchError> {
+                let _ = self.0.send(());
+                Err(FetchError::Connection)
+            }
+        }
+
+        let (calls_tx, calls_rx) = mpsc::channel();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let mut client = GuardedClient::new(ObservedFetch(calls_tx), RecordingLog::new());
+        client.before_send = Some(Arc::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        }));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancelled);
+        let (result_tx, result_rx) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let result = client
+                .fetch(
+                    open_policy,
+                    &|| worker_cancel.load(Ordering::SeqCst),
+                    MODEL_URL,
+                )
+                .err();
+            drop(client);
+            let _ = result_tx.send(result);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker reached hook");
+        cancelled.store(true, Ordering::SeqCst);
+        let result = result_rx.recv_timeout(Duration::from_secs(1));
+        let _ = release_tx.send(());
+        caller.join().unwrap();
+        assert_eq!(
+            result.expect("fetch stopped"),
+            Some(GuardFetchError::Cancelled)
+        );
+        assert_eq!(
+            calls_rx.recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn cancelled_before_fetch_sends_no_request() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (_release_tx, release_rx) = std::sync::mpsc::channel();
+        let client = GuardedClient::new(
+            BlockingFetch {
+                entered: entered_tx,
+                release: std::sync::Mutex::new(release_rx),
+            },
+            RecordingLog::new(),
+        );
+        assert_eq!(
+            client.fetch(open_policy, &|| true, MODEL_URL).err(),
+            Some(GuardFetchError::Cancelled)
+        );
+        assert!(entered_rx.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn cancel_wins_over_meeting_refusal() {
+        let (client, fetch, _) = fetch_rig();
+        let mut policy = open_policy();
+        policy.set_session_status(SessionStatus::Running);
+        assert_eq!(
+            client
+                .fetch(move || policy.clone(), &|| true, MODEL_URL)
+                .err(),
+            Some(GuardFetchError::Cancelled)
+        );
+        assert!(fetch.calls().is_empty());
+    }
+
+    fn blocked_fetch_stops_promptly(cancel: bool) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let policy = Arc::new(std::sync::Mutex::new(open_policy()));
+        let worker_cancel = cancelled.clone();
+        let worker_policy = policy.clone();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let client = GuardedClient::new(
+                BlockingFetch {
+                    entered: entered_tx,
+                    release: std::sync::Mutex::new(release_rx),
+                },
+                RecordingLog::new(),
+            );
+            let result = client
+                .fetch(
+                    || worker_policy.lock().unwrap().clone(),
+                    &|| worker_cancel.load(Ordering::SeqCst),
+                    MODEL_URL,
+                )
+                .err();
+            let _ = result_tx.send(result);
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("request started");
+        if cancel {
+            cancelled.store(true, Ordering::SeqCst);
+        } else {
+            policy
+                .lock()
+                .unwrap()
+                .set_session_status(SessionStatus::Running);
+        }
+        let result = result_rx.recv_timeout(Duration::from_secs(1));
+        let _ = release_tx.send(());
+        assert_eq!(
+            result.expect("fetch stopped within one second"),
+            Some(if cancel {
+                GuardFetchError::Cancelled
+            } else {
+                GuardFetchError::MeetingRunning
+            })
+        );
+    }
+
+    #[test]
+    fn cancel_during_blocked_fetch_returns_promptly() {
+        blocked_fetch_stops_promptly(true);
+    }
+
+    #[test]
+    fn meeting_during_blocked_fetch_returns_promptly() {
+        blocked_fetch_stops_promptly(false);
+    }
+
+    #[test]
+    fn fetch_refuses_http_before_the_transport() {
+        let (client, fetch, log) = fetch_rig();
+        // The host is on the list, so only the scheme can refuse this url.
+        let result = client.fetch(open_policy, &|| false, "http://models.example.com/a.bin");
+        assert_eq!(result.err(), Some(GuardFetchError::NotHttps));
+        assert!(fetch.calls().is_empty(), "plain http reached the transport");
+        assert!(log.events().is_empty(), "plain http logs no NET-01");
+    }
+
+    #[test]
+    fn fetch_logs_net01_for_a_host_off_the_list() {
+        let (client, fetch, log) = fetch_rig();
+        let result = client.fetch(PrivacyPolicy::default, &|| false, MODEL_URL);
+        assert_eq!(result.err(), Some(GuardFetchError::HostNotAllowed));
+        assert!(fetch.calls().is_empty());
+        assert_eq!(log.events().len(), 1);
+        assert_eq!(log.events()[0].code(), Some("NET-01"));
+    }
+
+    #[test]
+    fn fetch_makes_no_request_during_a_session() {
+        let (client, fetch, _) = fetch_rig();
+        let mut policy = open_policy();
+        policy.set_session_status(SessionStatus::Running);
+        let result = client.fetch(move || policy.clone(), &|| false, MODEL_URL);
+        assert_eq!(result.err(), Some(GuardFetchError::MeetingRunning));
+        assert!(
+            fetch.calls().is_empty(),
+            "a meeting session allowed a request"
+        );
+    }
+
+    #[test]
+    fn a_meeting_seen_just_before_the_send_sends_no_request() {
+        let (client, fetch, _) = fetch_rig();
+        let reads = std::cell::Cell::new(0);
+        // The first read admits the url; the meeting starts before the next one.
+        let policy_source = move || {
+            let mut policy = open_policy();
+            if reads.replace(reads.get() + 1) > 0 {
+                policy.set_session_status(SessionStatus::Running);
+            }
+            policy
+        };
+        let result = client.fetch(policy_source, &|| false, MODEL_URL);
+        assert_eq!(result.err(), Some(GuardFetchError::MeetingRunning));
+        assert!(
+            fetch.calls().is_empty(),
+            "a request followed a seen meeting"
+        );
+    }
+
+    #[test]
+    fn a_body_read_stops_when_a_session_starts() {
+        let (client, fetch, _) = fetch_rig();
+        let policy = std::sync::Arc::new(std::sync::Mutex::new(open_policy()));
+        let policy_source = policy.clone();
+        let mut response = client
+            .fetch(
+                move || policy_source.lock().unwrap().clone(),
+                &|| false,
+                MODEL_URL,
+            )
+            .unwrap();
+        assert_eq!(fetch.calls().len(), 1);
+        policy
+            .lock()
+            .unwrap()
+            .set_session_status(SessionStatus::Running);
+        let mut body = Vec::new();
+        let result = response.body.read_to_end(&mut body);
+        assert!(result.is_err(), "body read continued after meeting started");
+        assert!(
+            body.is_empty(),
+            "body bytes were delivered after meeting started"
+        );
     }
 
     /// local-only off, consent for `p` and `Text`, one host on each list.

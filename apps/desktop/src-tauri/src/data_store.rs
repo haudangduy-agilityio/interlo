@@ -5,7 +5,7 @@
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use store::{Store, StoreError};
 
@@ -13,7 +13,7 @@ const NO_HOME: &str = "E_STORE_NO_HOME";
 
 /// The result of the start step: the open store, or no store and one code.
 pub struct DataStore {
-    pub store: Option<Mutex<Store>>,
+    pub store: Option<Arc<Mutex<Store>>>,
     pub code: Option<&'static str>,
 }
 
@@ -34,7 +34,7 @@ pub fn start(home: Option<OsString>, log: &mut dyn Write) -> DataStore {
         .and_then(|path| Store::open(path).map_err(|error| code_of(&error)));
     match opened {
         Ok(store) => DataStore {
-            store: Some(Mutex::new(store)),
+            store: Some(Arc::new(Mutex::new(store))),
             code: None,
         },
         Err(code) => {
@@ -147,15 +147,21 @@ mod tests {
             let (first, log) = started(Some(home.path().into()));
             assert_eq!((first.code, log.as_str()), (None, ""));
             assert!(database_under(&home).is_file());
-            let store = first.store.unwrap().into_inner().unwrap();
-            assert_eq!(store.schema_version().unwrap(), 1);
+            let store = Arc::into_inner(first.store.unwrap())
+                .unwrap()
+                .into_inner()
+                .unwrap();
+            assert_eq!(store.schema_version().unwrap(), store::SCHEMA_VERSION);
             store.insert_meeting("m1", "kept", 7).unwrap();
         }
 
         let (second, log) = started(Some(home.path().into()));
 
         assert_eq!((second.code, log.as_str()), (None, ""));
-        let store = second.store.unwrap().into_inner().unwrap();
+        let store = Arc::into_inner(second.store.unwrap())
+            .unwrap()
+            .into_inner()
+            .unwrap();
         let title: String = store
             .conn()
             .query_row("SELECT title FROM meetings WHERE id = 'm1'", [], |row| {
@@ -175,8 +181,8 @@ mod tests {
                     changed_database(
                         path,
                         "INSERT INTO schema_migrations (version, name, applied_ms, incompatible)
-                         VALUES (2, 'later', 0, 1);
-                         PRAGMA user_version = 2;",
+                         VALUES (3, 'later', 0, 1);
+                         PRAGMA user_version = 3;",
                     );
                 },
                 "E_STORE_INCOMPATIBLE",

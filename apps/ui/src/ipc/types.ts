@@ -115,6 +115,7 @@ export const IPC_ERROR_CODES = [
   "MEETING_RUNNING",
   "NO_MEETING",
   "INVALID_INPUT",
+  "MODEL_ERROR",
   "START_FAILED",
 ] as const;
 export type IpcErrorCode = (typeof IPC_ERROR_CODES)[number];
@@ -141,6 +142,14 @@ export type MeetingIdResult = { meetingId: string };
 export type SetMuteArgs = { direction: Direction; muted: boolean };
 export type SetSettingArgs = { key: SettingKey; value: SettingValue };
 export type AddNoteArgs = { text: string; tag: string | null };
+export type CorrectLineArgs = { meetingId: string; lineId: string; text: string };
+export type RevertLineCorrectionArgs = { meetingId: string; lineId: string };
+/** The fixed text of a line as it was kept (trimmed). */
+export interface CorrectedLine {
+  lineId: string;
+  text: string;
+  createdAtMs: number;
+}
 
 /** Command name to argument and result types. */
 export interface CommandMap {
@@ -156,6 +165,8 @@ export interface CommandMap {
   set_setting: { args: SetSettingArgs; result: void };
   list_notes: { args: undefined; result: Note[] };
   add_note: { args: AddNoteArgs; result: Note };
+  correct_line: { args: CorrectLineArgs; result: CorrectedLine };
+  revert_line_correction: { args: RevertLineCorrectionArgs; result: void };
 }
 export type CommandName = keyof CommandMap;
 

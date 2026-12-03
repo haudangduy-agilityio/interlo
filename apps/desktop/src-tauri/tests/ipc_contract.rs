@@ -22,9 +22,10 @@ use interlo_desktop::events::{
     MODELS_PROGRESS,
 };
 use interlo_desktop::ipc::{
-    AddNoteArgs, AppSettings, CancelModelDownloadArgs, DownloadModelArgs, ErrorCode, IpcError,
-    MeetingHandle, MeetingMode, MeetingSummary, ModelInfo, Note, SetMuteArgs, SetSettingArgs,
-    SetupGroup, SetupStatus, StartMeetingArgs,
+    AddNoteArgs, AppSettings, CancelModelDownloadArgs, CorrectLineArgs, CorrectedLine,
+    DownloadModelArgs, ErrorCode, IpcError, MeetingHandle, MeetingMode, MeetingSummary, ModelInfo,
+    Note, RevertLineCorrectionArgs, SetMuteArgs, SetSettingArgs, SetupGroup, SetupStatus,
+    StartMeetingArgs,
 };
 use model_store::DownloadRegistry;
 use serde::de::DeserializeOwned;
@@ -488,4 +489,132 @@ fn a_renamed_or_extra_argument_does_not_fit_the_rust_arguments() {
         serde_json::from_value::<CancelModelDownloadArgs>(json!({ "id": "sr", "x": 1 })).is_err()
     );
     assert!(serde_json::from_value::<CancelModelDownloadArgs>(json!({})).is_err());
+}
+
+// ---- caption corrections (TASK-281) ----
+
+#[test]
+fn corrected_line_fixture_fits_the_rust_result() {
+    let dto: CorrectedLine = round_trip("corrected_line.json");
+
+    assert_eq!(dto.line_id, "u-007");
+    assert_eq!(dto.text, "Ann owns the release.");
+}
+
+#[test]
+fn correction_args_fixtures_fit_the_rust_arguments() {
+    let correct: CorrectLineArgs = round_trip("args/correct_line.json");
+    let revert: RevertLineCorrectionArgs = round_trip("args/revert_line_correction.json");
+
+    assert_eq!(correct.meeting_id, revert.meeting_id);
+    assert_eq!(correct.line_id, revert.line_id);
+}
+
+#[test]
+fn correction_args_reject_unknown_and_missing_keys() {
+    for bad in [
+        serde_json::json!({ "meetingId": "m1", "lineId": "u1" }),
+        serde_json::json!({ "meetingId": "m1", "lineId": "u1", "text": "x", "x": 1 }),
+        serde_json::json!({ "meetingId": 1, "lineId": "u1", "text": "x" }),
+    ] {
+        assert!(
+            serde_json::from_value::<CorrectLineArgs>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+    assert!(serde_json::from_value::<RevertLineCorrectionArgs>(
+        serde_json::json!({ "meetingId": "m1", "lineId": "u1", "text": "x" })
+    )
+    .is_err());
+}
+
+#[test]
+fn a_debug_print_of_a_correction_never_holds_the_text() {
+    let line: CorrectedLine = round_trip("corrected_line.json");
+    let args: CorrectLineArgs = round_trip("args/correct_line.json");
+
+    assert!(!format!("{line:?}").contains(&line.text));
+    assert!(!format!("{args:?}").contains(&args.text));
+}
+
+fn contract_text() -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/ipc-contract.md");
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// The row of the command table that starts with `| <command> |`.
+fn command_row(doc: &str, command: &str) -> String {
+    let start = format!("| {command} |");
+    doc.lines()
+        .find(|l| l.starts_with(&start))
+        .unwrap_or_else(|| panic!("no row for {command}"))
+        .to_string()
+}
+
+#[test]
+fn contract_lists_both_commands() {
+    let doc = contract_text();
+
+    let correct = command_row(&doc, "correct_line");
+    assert!(
+        correct.contains("`{ meetingId, lineId, text }`"),
+        "{correct}"
+    );
+    assert!(
+        correct.contains("`{ lineId, text, createdAtMs }`"),
+        "{correct}"
+    );
+    for code in ["INVALID_INPUT", "MEETING_RUNNING", "NOT_IMPLEMENTED"] {
+        assert!(correct.contains(code), "{code}: {correct}");
+    }
+
+    let revert = command_row(&doc, "revert_line_correction");
+    assert!(revert.contains("`{ meetingId, lineId }`"), "{revert}");
+    for code in ["INVALID_INPUT", "MEETING_RUNNING", "NOT_IMPLEMENTED"] {
+        assert!(revert.contains(code), "{code}: {revert}");
+    }
+}
+
+#[test]
+fn contract_states_the_export_rule() {
+    let doc = contract_text();
+
+    assert!(
+        doc.contains(
+            "An export uses the effective text of a line and does not carry the original text."
+        ),
+        "the export rule is missing"
+    );
+}
+
+#[test]
+fn ipc_contract_doc_states_the_batching_rule() {
+    // Line wraps are not part of the rule.
+    let doc = contract_text()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let window = interlo_desktop::events::CAPTION_WINDOW_MS;
+
+    assert!(
+        !doc.contains("is not batched"),
+        "the old line says that captions are not batched"
+    );
+    for needed in [
+        "`meeting://caption` is batched".to_string(),
+        format!("one batch per {window} ms"),
+        "`CAPTION_WINDOW_MS`".to_string(),
+        "one event per `lineId`".to_string(),
+        // The whole sentence: "before `idle`" also stands in another rule.
+        "Queued captions go out before any voice, latency or banner event and before `idle`; \
+         no caption follows a stop."
+            .to_string(),
+        "Transcript is not being saved.".to_string(),
+    ] {
+        assert!(doc.contains(&needed), "ipc-contract.md lacks: {needed}");
+    }
+    assert_eq!(
+        interlo_desktop::session::feed::JOURNAL_WARNING,
+        "Transcript is not being saved."
+    );
 }

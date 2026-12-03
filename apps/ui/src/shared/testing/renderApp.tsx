@@ -23,16 +23,20 @@ export interface FlakyTransport extends MockTransport {
    */
   failCommand(cmd: string, failure: string | IpcError): void;
   heal(cmd: string): void;
+  /** The commands that were rejected, in order, so a test can wait for a failure. */
+  rejected: readonly string[];
 }
 
 /** The mock transport plus a switch to make single commands reject. */
 export function createFlakyTransport(options: MockOptions = {}): FlakyTransport {
   const mock = createMockTransport({ autoEmit: false, ...options });
   const failures = new Map<string, string | IpcError>();
+  const rejected: string[] = [];
   const transport: Transport = {
     invoke: <T,>(cmd: string, args?: Record<string, unknown>) => {
       const failure = failures.get(cmd);
       if (failure === undefined) return mock.invoke<T>(cmd, args);
+      rejected.push(cmd);
       return Promise.reject(typeof failure === "string" ? new Error(failure) : failure);
     },
     listen: mock.listen,
@@ -40,6 +44,7 @@ export function createFlakyTransport(options: MockOptions = {}): FlakyTransport 
   return {
     ...transport,
     emit: mock.emit,
+    rejected,
     failCommand: (cmd, failure) => void failures.set(cmd, failure),
     heal: (cmd) => void failures.delete(cmd),
   };

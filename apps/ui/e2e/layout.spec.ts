@@ -68,3 +68,136 @@ for (const width of [900, 760, 480, 360]) {
     ).toBeVisible();
   });
 }
+
+// TASK-272 AC-11 (D8): the Setup cards sit in two columns above 980 px and in one column at
+// 980 px and below. The wireframe breakpoint is `max-width: 980px`.
+async function openSetup(page: import("@playwright/test").Page, width: number) {
+  await page.setViewportSize({ width, height: 800 });
+  await page.goto("/");
+  await page
+    .getByRole("navigation", { name: "Main" })
+    .getByRole("button", { name: "Setup" })
+    .click();
+  await expect(page.getByRole("heading", { name: "Set up Interlo", level: 1 })).toBeVisible();
+  await expect(page.getByText(/of 8 ready/)).toBeVisible();
+}
+
+for (const { width, columns } of [
+  { width: 1200, columns: 2 },
+  { width: 981, columns: 2 },
+  { width: 980, columns: 1 },
+  { width: 979, columns: 1 },
+  { width: 900, columns: 1 },
+]) {
+  test(`the Setup cards use ${columns} column(s) at ${width} px`, async ({ page }) => {
+    await openSetup(page, width);
+    const counts = await page
+      .locator(".grid--2")
+      .evaluateAll((els) =>
+        els.map((el) => getComputedStyle(el).gridTemplateColumns.split(" ").length),
+      );
+    expect(counts).toEqual([columns, columns]);
+  });
+}
+
+for (const width of [981, 960, 900]) {
+  test(`the Setup page does not scroll sideways at ${width} px`, async ({ page }) => {
+    await openSetup(page, width);
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
+  });
+}
+
+// TASK-280 AC-1: the word "Re-check" never splits at its hyphen in a fix sentence or a setup
+// step. A span that wraps over two lines has two client rects, so one rect means one line. The
+// first check uses the real column; the second squeezes the column until every sentence wraps,
+// because the real column at these widths may not wrap the word at all.
+const rechecks = (page: import("@playwright/test").Page) =>
+  page.locator(".setup-fix, .steps li").evaluateAll((els) =>
+    els
+      .filter((el) => el.textContent?.includes("Re-check"))
+      .map((el) => ({
+        step: el.closest(".steps") !== null,
+        rects: el.querySelector(".nobreak")?.getClientRects().length ?? 0,
+      })),
+  );
+
+// The browser mock takes no option from the page, so a test that needs another setup state changes
+// the served mock module. If the module changes shape, the state is not there and the test fails.
+async function changeMock(page: import("@playwright/test").Page, from: string, to: string) {
+  await page.route(/\/src\/ipc\/mockTransport\.ts/, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: (await response.text()).replace(from, to) });
+  });
+}
+
+for (const width of [1100, 981, 900]) {
+  test(`Re-check stays on one line in every Setup sentence at ${width} px`, async ({ page }) => {
+    // The setup steps show only with a missing virtual microphone.
+    await changeMock(
+      page,
+      'options.devices?.[id] ?? "ok"',
+      'options.devices?.[id] ?? (id === "vmic" ? "missing" : "ok")',
+    );
+    await openSetup(page, width);
+    await page.getByRole("button", { name: "Show setup steps" }).click();
+    await expect(page.locator(".steps .nobreak").first()).toBeVisible();
+    for (const squeeze of [false, true]) {
+      // The page CSP allows no injected style element; the style object is allowed.
+      if (squeeze)
+        await page
+          .locator(".step__body, .steps li")
+          .evaluateAll((els) =>
+            els.forEach((el) => ((el as HTMLElement).style.maxWidth = "2.5rem")),
+          );
+      const words = await rechecks(page);
+      expect(words.some((word) => word.step)).toBe(true);
+      expect(words.some((word) => !word.step)).toBe(true);
+      for (const word of words) {
+        expect(word.rects, `Re-check has no single line (squeezed: ${squeeze})`).toBe(1);
+      }
+    }
+  });
+}
+
+// TASK-280 AC-2 (amended): a model row that installs loses text width only by the amount its
+// Installing chip is wider than the Ready chip, and a ready row reserves no extra width.
+const rowWidths = (page: import("@playwright/test").Page, title: string) =>
+  page
+    .getByRole("region", { name: "Models" })
+    .locator("li.step", { has: page.getByText(title, { exact: true }) })
+    .evaluate((li) => {
+      const width = (selector: string) => li.querySelector(selector)!.getBoundingClientRect().width;
+      const bar = li.querySelector(":scope > .download");
+      const pad = getComputedStyle(li);
+      return {
+        text: width(".step__body"),
+        right: width(".step__act"),
+        chip: width(".step__act .chip"),
+        barUnderRow: bar !== null,
+        bar: bar?.getBoundingClientRect().width ?? 0,
+        inner: li.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight),
+      };
+    });
+
+for (const width of [1100, 981, 900]) {
+  test(`an installing model row narrows only by its chip at ${width} px`, async ({ page }) => {
+    await changeMock(
+      page,
+      'models.get(id)?.state ?? "missing"',
+      'id === "tr" ? "downloading" : "ok"',
+    );
+    await openSetup(page, width);
+    const ready = await rowWidths(page, "Speech recognition");
+    const installing = await rowWidths(page, "Translation");
+    expect(installing.barUnderRow).toBe(true);
+    // The progress block spans the row, not one column of it.
+    expect(Math.abs(installing.inner - installing.bar)).toBeLessThanOrEqual(1);
+    expect(Math.abs(ready.right - ready.chip)).toBeLessThanOrEqual(1);
+    const narrower = ready.text - installing.text;
+    expect(Math.abs(narrower - (installing.chip - ready.chip))).toBeLessThanOrEqual(1);
+    expect(narrower).toBeLessThanOrEqual(36);
+  });
+}
