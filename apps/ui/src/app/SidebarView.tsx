@@ -12,6 +12,8 @@ export interface SidebarViewProps {
   onOpenSettings: () => void;
   /** Setup items that are not ready, or null while the check loads or when it failed. */
   setupCount: number | null;
+  /** Meetings the list holds, or null while the first read loads or when it failed. */
+  meetingCount: number | null;
   setupState: LocalSetupState;
   meetingRunning: boolean;
   /** The page behind the settings sheet cannot be reached. */
@@ -25,40 +27,51 @@ const SETUP_LINE = {
   unknown: "shell.localUnknown",
 } as const;
 
+/** The chip of a nav item and the text that describes it to assistive technology. */
+interface NavChip {
+  kind: "count" | "live";
+  count?: number;
+  hint: string;
+}
+
 function NavButton({
   item,
   current,
-  count,
+  chip,
   onNavigate,
 }: {
   item: NavItem;
   current: boolean;
-  count: number | null;
+  chip: NavChip | null;
   onNavigate: SidebarViewProps["onNavigate"];
 }) {
   const t = useT();
   const hintId = useId();
-  const showCount = count !== null && count > 0;
   return (
     <>
       <button
         type="button"
         className="nav__item"
         aria-current={current ? "page" : undefined}
-        aria-describedby={showCount ? hintId : undefined}
+        aria-describedby={chip ? hintId : undefined}
         onClick={() => onNavigate(item.id)}
       >
         <Icon name={item.icon} size={17} />
         {t(item.labelKey)}
-        {showCount ? (
+        {chip?.kind === "count" ? (
           <span className="chip" aria-hidden="true">
-            {count}
+            {chip.count}
+          </span>
+        ) : null}
+        {chip?.kind === "live" ? (
+          <span className="chip chip--live" aria-hidden="true">
+            <span className="dot dot--live" />
           </span>
         ) : null}
       </button>
-      {showCount ? (
+      {chip ? (
         <span id={hintId} className="sr-only">
-          {t("shell.setupBadge", { count })}
+          {chip.hint}
         </span>
       ) : null}
     </>
@@ -70,6 +83,25 @@ export function SidebarView(props: SidebarViewProps) {
   const t = useT();
   const search = useUnavailable();
   const meter = useUnavailable();
+  const chipFor = (id: NavItem["id"]): NavChip | null => {
+    if (id === "setup" && props.setupCount !== null && props.setupCount > 0)
+      return {
+        kind: "count",
+        count: props.setupCount,
+        hint: t("shell.setupBadge", { count: props.setupCount }),
+      };
+    if (id === "live" && props.meetingRunning) return { kind: "live", hint: t("shell.liveBadge") };
+    if (id === "meetings" && props.meetingCount !== null && props.meetingCount > 0)
+      return {
+        kind: "count",
+        count: props.meetingCount,
+        hint:
+          props.meetingCount === 1
+            ? t("shell.meetingBadge")
+            : t("shell.meetingsBadge", { count: props.meetingCount }),
+      };
+    return null;
+  };
   return (
     <aside className="sb" inert={props.inert}>
       <div className="brand">
@@ -87,7 +119,7 @@ export function SidebarView(props: SidebarViewProps) {
             key={item.id}
             item={item}
             current={props.active === item.id}
-            count={item.id === "setup" ? props.setupCount : null}
+            chip={chipFor(item.id)}
             onNavigate={props.onNavigate}
           />
         ))}

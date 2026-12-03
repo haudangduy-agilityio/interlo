@@ -1,4 +1,6 @@
 import { surfaceHref } from "./screens";
+import { useNow } from "../shared/clock";
+import { formatClock } from "../shared/format";
 import { useT } from "../shared/i18n";
 import type { MeetingMode } from "../ipc/types";
 import { Button, Icon, useUnavailable } from "../shared/ui";
@@ -11,10 +13,32 @@ export interface TopBarViewProps {
   stopping: boolean;
   /** A start request is waiting. */
   starting: boolean;
+  /** When the running meeting started, on the shell's clock. Null while it is starting. */
+  startedAtMs: number | null;
+  /** Both directions are muted: the Live chip says so. */
+  paused: boolean;
+  /** The meeting detail page is open: show the way back to the Meetings list. */
+  backToMeetings: boolean;
+  onBack: () => void;
   onStart: (mode?: MeetingMode) => void;
   onReviewSetup: () => void;
   onStop: () => void;
   onGoLive: () => void;
+}
+
+/**
+ * The time since the meeting started. It lives in its own component so the one-second tick
+ * re-renders this text only, and the clock is released when the chip leaves the screen. The
+ * digits are hidden from assistive technology, so they are not announced each second.
+ */
+function LiveClock({ startedAtMs }: { startedAtMs: number }) {
+  const now = useNow();
+  return (
+    <span className="topbar__clock" aria-hidden="true">
+      {" · "}
+      {formatClock((now - startedAtMs) / 1000)}
+    </span>
+  );
 }
 
 /** The top bar of the demo: language pair, Start or Live and Stop, compact window. */
@@ -25,6 +49,17 @@ export function TopBarView(props: TopBarViewProps) {
   const theme = useUnavailable();
   return (
     <div className="top" role="toolbar" aria-label={t("topbar.label")}>
+      {props.backToMeetings ? (
+        <button
+          type="button"
+          className="chip"
+          aria-label={t("topbar.backToMeetings")}
+          onClick={props.onBack}
+        >
+          <Icon name="back" size={14} />
+          {t("nav.meetings")}
+        </button>
+      ) : null}
       <div className="pair">
         <button type="button" className="pair__btn" aria-label={t("topbar.pair")} {...pair.attrs}>
           <span>
@@ -48,6 +83,12 @@ export function TopBarView(props: TopBarViewProps) {
           <button type="button" className="chip chip--live" onClick={props.onGoLive}>
             <span className="dot dot--live" aria-hidden="true" />
             {t("topbar.live")}
+            {props.startedAtMs !== null ? <LiveClock startedAtMs={props.startedAtMs} /> : null}
+            {props.paused ? (
+              <span>
+                <span aria-hidden="true">{" ·"}</span> {t("topbar.paused")}
+              </span>
+            ) : null}
           </button>
           <Button variant="danger" disabled={props.stopping} onClick={props.onStop}>
             <Icon name="stop" size={14} />
