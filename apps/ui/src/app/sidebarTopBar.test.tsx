@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { sampleMeetings, sampleModels } from "../ipc/mockTransport";
 import { ClockProvider } from "../shared/clock";
+import { ensureChecked } from "../shared/testing/flows";
 import { createManualClock } from "../shared/testing/manualClock";
 import { TopBarView, type TopBarViewProps } from "./TopBarView";
 import { renderApp, type RenderAppOptions } from "../shared/testing/renderApp";
@@ -26,10 +27,8 @@ async function fillStartDialog(user: User) {
     within(dialog).getByRole("combobox", { name: "Meeting app" }),
     "browser",
   );
-  await user.click(within(dialog).getByRole("checkbox", { name: "I use headphones" }));
-  await user.click(
-    within(dialog).getByRole("checkbox", { name: "My meeting app microphone is set to Interlo" }),
-  );
+  await ensureChecked(user, dialog, "I use headphones");
+  await ensureChecked(user, dialog, "My meeting app microphone is set to Interlo");
   await user.click(within(dialog).getByRole("button", { name: "Start now" }));
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useAppState, useToast } from "../../app/AppState";
 import { useClient } from "../../ipc/ClientProvider";
 import { toUiError } from "../../ipc/errors";
@@ -7,7 +7,13 @@ import { useSession } from "../../ipc/SessionProvider";
 import type { Direction, MeetingMode } from "../../ipc/types";
 import { useT } from "../../shared/i18n";
 import { useActionFailure } from "../../shared/useActionFailure";
-import { StartPanel, toStartArgs, useStartForm } from "../start";
+import {
+  StartPanel,
+  headphonesDetected,
+  toStartArgs,
+  useFreshSetupCheck,
+  useStartForm,
+} from "../start";
 import { LiveView } from "./LiveView";
 
 export function LiveScreen() {
@@ -20,6 +26,11 @@ export function LiveScreen() {
   const [mode, setMode] = useState<MeetingMode>("both");
   const { banner, fail, clear } = useActionFailure();
   const startForm = useStartForm();
+  const freshCheck = useFreshSetupCheck();
+  const sessionStatus = useRef(session.status);
+  useLayoutEffect(() => {
+    sessionStatus.current = session.status;
+  }, [session.status]);
 
   const setupBlocked = session.startFailure?.kind === "setup-incomplete";
   const settingsOpen = app.settingsOpen;
@@ -44,6 +55,22 @@ export function LiveScreen() {
       cancelled = true;
     };
   }, [setupBlocked, settingsOpen, client, clearStartFailure]);
+
+  // The headphones answer is pre-filled from a fresh setup check (D-198). When the check cannot
+  // run, the box stays empty: the owner confirms it by hand, which is the safe side.
+  const openStartPanel = async () => {
+    const check = await freshCheck();
+    // A newer press owns the outcome.
+    if (check.kind === "stale") return;
+    const detected = check.kind === "ok" && headphonesDetected(check.status);
+    if (check.kind === "failed") {
+      // The box stays empty and the owner confirms it by hand, but the failure is shown.
+      toast(t("start.checkFailed", { message: toUiError(check.error).message }), "error");
+    }
+    // A meeting may have begun during the check. Its panel would reappear when it stops.
+    if (sessionStatus.current !== "idle") return;
+    startForm.begin(detected);
+  };
 
   const confirmStart = async () => {
     const outcome = await start(toStartArgs(mode, startForm.form));
@@ -83,7 +110,7 @@ export function LiveScreen() {
           />
         ) : null
       }
-      onStart={startForm.begin}
+      onStart={() => void openStartPanel()}
       onStop={() => run(stop)}
       onToggleMute={(direction: Direction) => {
         const muted = direction === "out" ? session.mutedOut : session.mutedIn;

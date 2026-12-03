@@ -1,14 +1,22 @@
 import { screen, within } from "@testing-library/react";
 import type { UserEvent } from "@testing-library/user-event";
 
+/** Tick a checkbox only when it is not ticked yet, so a pre-filled answer stays ticked. */
+export async function ensureChecked(
+  user: UserEvent,
+  container: HTMLElement,
+  name: string,
+): Promise<void> {
+  const box = within(container).getByRole("checkbox", { name }) as HTMLInputElement;
+  if (!box.checked) await user.click(box);
+}
+
 /** Fill the "Before you start" panel so every per-meeting check passes, then confirm. */
 export async function confirmStartPanel(user: UserEvent): Promise<void> {
   const panel = await screen.findByRole("region", { name: "Before you start" });
   await user.selectOptions(within(panel).getByRole("combobox", { name: "Meeting app" }), "browser");
-  await user.click(within(panel).getByRole("checkbox", { name: "I use headphones" }));
-  await user.click(
-    within(panel).getByRole("checkbox", { name: "My meeting app microphone is set to Interlo" }),
-  );
+  await ensureChecked(user, panel, "I use headphones");
+  await ensureChecked(user, panel, "My meeting app microphone is set to Interlo");
   await user.click(within(panel).getByRole("button", { name: "Start now" }));
 }
 

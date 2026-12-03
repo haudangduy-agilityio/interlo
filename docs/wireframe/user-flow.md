@@ -33,7 +33,7 @@ not finished until the states are seen in a browser (see open questions).
 |---|---|---|---|---|---|
 | S-01 | user | Home or Live meeting (no meeting running) | Press Start meeting (always enabled; the menu next to it offers Both directions, Listen only, Speak only) | S-02 | |
 | S-02 | system | Readiness gate (layer 1) | Check microphone, meeting audio, virtual microphone and models (four names) | Yes: S-02b, No: S-04 | |
-| S-02b | system | Per-meeting checklist (layer 2) | Confirm headphones, meeting app microphone, meeting app and routing | Yes: S-03, No: S-06 | |
+| S-02b | system | Per-meeting checklist (layer 2) | Confirm headphones (ticked already when the setup report found headphones, D-198), meeting app microphone (always empty), meeting app and routing | Yes: S-03, No: S-06 | |
 | S-03 | system | Live meeting, mode from the switch | Start capture and captions | S-05 | |
 | S-04 | system | Start refused: Setup screen opens | Show a toast naming what is not on (`SETUP_INCOMPLETE`) | S-06 | |
 | S-05 | user | Live meeting running | Talk, mute, pause (J9), change mode, change language pair (J10), stop | J2 | |
