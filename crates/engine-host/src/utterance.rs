@@ -9,9 +9,18 @@ use crate::speech_features::MIN_SPAN_SAMPLES;
 /// Samples before the start of speech that a span also holds: 192 ms at 16 kHz.
 /// Starting value: M1-26 may tune it.
 pub const LEAD_IN_SAMPLES: usize = 3_072;
-/// A span that reaches this length is cut: 15 s at 16 kHz, under the most that
-/// the recognizer takes. Starting value.
+/// A span that reaches this length is cut, at this length or at a quiet place
+/// shortly before it: 15 s at 16 kHz, under the most that the recognizer takes.
+/// Starting value.
 pub const CUT_SPAN_SAMPLES: usize = 240_000;
+/// The part at the end of a full span that is searched for a quiet place to
+/// cut: 2 s at 16 kHz. Starting value.
+const QUIET_LOOK_BACK_SAMPLES: usize = 32_000;
+/// The frame of that search: 30 ms at 16 kHz. Starting value.
+const QUIET_FRAME_SAMPLES: usize = 480;
+/// A frame is quiet when its RMS is below this level, with samples from -1.0 to
+/// 1.0. Starting value, not measured on a real microphone.
+const QUIET_RMS: f32 = 0.01;
 
 /// The samples of one piece of speech.
 #[derive(Debug, Clone, PartialEq)]
@@ -81,10 +90,43 @@ impl SpanBuilder {
     fn cut_full_spans(&mut self, mut from: u64, to: u64, spans: &mut Vec<Span>) -> u64 {
         while to.saturating_sub(from) >= CUT_SPAN_SAMPLES as u64 {
             let end = from + CUT_SPAN_SAMPLES as u64;
-            self.close(from, end, true, spans);
-            from = end;
+            let cut = self.quiet_cut(end).unwrap_or(end);
+            self.close(from, cut, true, spans);
+            from = cut;
         }
         from
+    }
+
+    /// Where to cut a full span that ends at `end`: the middle of the quiet
+    /// stretch that holds the quietest frame of its last
+    /// `QUIET_LOOK_BACK_SAMPLES`. `None` when no frame there is quiet.
+    fn quiet_cut(&self, end: u64) -> Option<u64> {
+        let window_start = end - QUIET_LOOK_BACK_SAMPLES as u64;
+        let first = (window_start - self.held_from) as usize;
+        let window = &self.held[first..first + QUIET_LOOK_BACK_SAMPLES];
+        // Whole frames only: the samples after the last one are not searched.
+        let (frames, _) = window.as_chunks::<QUIET_FRAME_SAMPLES>();
+        let is_quiet = |level: f32| level < QUIET_RMS;
+        // Latest frame first: `min_by` keeps the first of two equal frames.
+        let (quietest, _) = frames
+            .iter()
+            .map(|frame| rms(frame))
+            .enumerate()
+            .rev()
+            .filter(|(_, level)| is_quiet(*level))
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))?;
+        let earlier = frames[..quietest]
+            .iter()
+            .rev()
+            .take_while(|frame| is_quiet(rms(*frame)))
+            .count();
+        let later = frames[quietest..]
+            .iter()
+            .take_while(|frame| is_quiet(rms(*frame)))
+            .count();
+        let stretch_start = (quietest - earlier) * QUIET_FRAME_SAMPLES;
+        let stretch_length = (earlier + later) * QUIET_FRAME_SAMPLES;
+        Some(window_start + (stretch_start + stretch_length / 2) as u64)
     }
 
     /// End the span `from..end` and keep it when it is long enough.
@@ -108,6 +150,10 @@ impl SpanBuilder {
         self.held.drain(..(keep_from - self.held_from) as usize);
         self.held_from = keep_from;
     }
+}
+
+fn rms(frame: &[f32]) -> f32 {
+    (frame.iter().map(|sample| sample * sample).sum::<f32>() / frame.len() as f32).sqrt()
 }
 
 #[cfg(test)]
@@ -252,5 +298,222 @@ mod tests {
         let mut stream = Stream::default();
         stream.start(0, 1_536);
         assert_eq!(lengths(&stream.end(1_600, 2_048)), [1_600]);
+    }
+
+    /// A sample level that no frame holding it counts as quiet.
+    const LOUD: f32 = 0.5;
+
+    /// A stream whose sample at position `p` is `signal(p)`, with a speech start
+    /// at sample 0, so a test can put silences where it wants them.
+    struct Signal<F> {
+        builder: SpanBuilder,
+        position: u64,
+        signal: F,
+    }
+
+    impl<F: Fn(u64) -> f32> Signal<F> {
+        fn new(signal: F) -> Self {
+            let mut stream = Self {
+                builder: SpanBuilder::new(),
+                position: 0,
+                signal,
+            };
+            let start = SpeechEvent::Start { at_sample: 0 };
+            assert_eq!(stream.until(FRAME_SAMPLES as u64, Some(start)), []);
+            stream
+        }
+
+        /// As `Stream::until`.
+        fn until(&mut self, position: u64, event: Option<SpeechEvent>) -> Vec<Span> {
+            let mut spans = Vec::new();
+            while self.position < position {
+                let frame: Vec<f32> = (self.position..self.position + FRAME_SAMPLES as u64)
+                    .map(&self.signal)
+                    .collect();
+                self.position += FRAME_SAMPLES as u64;
+                let event = event.filter(|_| self.position >= position);
+                spans.extend(self.builder.push(&frame, event));
+            }
+            spans
+        }
+    }
+
+    /// Loud everywhere, except the `(from, end, level)` stretches.
+    fn loud_except(silences: &[(u64, u64, f32)]) -> impl Fn(u64) -> f32 + '_ {
+        move |at| {
+            silences
+                .iter()
+                .find(|(from, end, _)| (*from..*end).contains(&at))
+                .map_or(LOUD, |(_, _, level)| *level)
+        }
+    }
+
+    /// The first span that a 20 s clip gives when its length reaches the limit.
+    fn first_cut(silences: &[(u64, u64, f32)]) -> Span {
+        let mut stream = Signal::new(loud_except(silences));
+        let mut spans = stream.until(240_128, None);
+        assert_eq!(spans.len(), 1);
+        spans.remove(0)
+    }
+
+    #[test]
+    fn quiet_cut_lands_in_the_middle_of_a_pause_in_the_window() {
+        let silences = [(224_000, 228_800, 0.0)];
+        let mut stream = Signal::new(loud_except(&silences));
+        let end = SpeechEvent::End { at_sample: 320_000 };
+        let spans = stream.until(320_000, Some(end));
+
+        assert_eq!(lengths(&spans), [226_480, 93_520]);
+        assert_eq!(
+            spans.iter().map(|s| s.forced).collect::<Vec<_>>(),
+            [true, false]
+        );
+        let rest: Vec<f32> = (226_480..320_000).map(loud_except(&silences)).collect();
+        assert_eq!(spans[1].samples, rest);
+    }
+
+    #[test]
+    fn no_quiet_frame_keeps_the_exact_cut() {
+        let span = first_cut(&[]);
+        assert_eq!(span.samples.len(), 240_000);
+        assert!(span.forced);
+    }
+
+    #[test]
+    fn quiet_cut_happens_when_the_span_is_full() {
+        let silences = [(224_000, 228_800, 0.0)];
+        let mut stream = Signal::new(loud_except(&silences));
+        assert_eq!(stream.until(239_616, None), []);
+        assert_eq!(lengths(&stream.until(240_128, None)), [226_480]);
+    }
+
+    #[test]
+    fn a_silence_just_before_the_window_is_ignored() {
+        let span = first_cut(&[(207_520, 208_000, 0.0)]);
+        assert_eq!(span.samples.len(), 240_000);
+        assert!(span.forced);
+    }
+
+    #[test]
+    fn a_frame_at_the_start_of_the_window_counts() {
+        let span = first_cut(&[(208_000, 208_480, 0.0)]);
+        assert_eq!(span.samples.len(), 208_240);
+    }
+
+    #[test]
+    fn the_last_320_samples_of_the_window_are_not_a_frame() {
+        let span = first_cut(&[(239_680, 240_000, 0.0)]);
+        assert_eq!(span.samples.len(), 240_000);
+    }
+
+    #[test]
+    fn a_frame_is_quiet_at_rms_0_0099() {
+        let span = first_cut(&[(224_000, 228_800, 0.0099)]);
+        assert_eq!(span.samples.len(), 226_480);
+    }
+
+    #[test]
+    fn a_frame_is_not_quiet_at_rms_0_0101() {
+        let span = first_cut(&[(224_000, 228_800, 0.0101)]);
+        assert_eq!(span.samples.len(), 240_000);
+    }
+
+    #[test]
+    fn the_search_stops_at_the_end_of_the_span() {
+        // The push that fills the second span also holds samples after its end.
+        let silences = [(479_680, 480_160, 0.0)];
+        let mut stream = Signal::new(loud_except(&silences));
+        assert_eq!(lengths(&stream.until(480_256, None)), [240_000, 240_000]);
+    }
+
+    #[test]
+    fn a_frame_at_the_quiet_level_is_not_quiet() {
+        // One such sample in a silent frame gives an RMS of exactly `QUIET_RMS`.
+        let spike = f32::from_bits(0x3e60_58df);
+        let mut frame = [0.0; QUIET_FRAME_SAMPLES];
+        frame[0] = spike;
+        assert_eq!(rms(&frame), QUIET_RMS);
+
+        let span = first_cut(&[(224_320, 224_321, spike), (224_321, 224_800, 0.0)]);
+        assert_eq!(span.samples.len(), 240_000);
+    }
+
+    #[test]
+    fn the_deepest_silence_wins() {
+        let span = first_cut(&[(216_000, 220_800, 0.005), (228_000, 232_800, 0.0)]);
+        assert_eq!(span.samples.len(), 230_320);
+        // Also when the deeper silence comes first.
+        let span = first_cut(&[(216_000, 220_800, 0.0), (228_000, 232_800, 0.005)]);
+        assert_eq!(span.samples.len(), 218_320);
+    }
+
+    #[test]
+    fn with_equal_depth_the_later_silence_wins() {
+        let span = first_cut(&[(216_000, 220_800, 0.0), (228_000, 232_800, 0.0)]);
+        assert_eq!(span.samples.len(), 230_320);
+    }
+
+    #[test]
+    fn the_cut_is_in_the_middle_of_an_odd_stretch() {
+        let span = first_cut(&[(224_320, 227_680, 0.0)]);
+        assert_eq!(span.samples.len(), 226_000);
+    }
+
+    /// Length of the 60 s clip of one long monologue.
+    const MONOLOGUE_SAMPLES: u64 = 960_000;
+
+    /// A sample of that clip: 200 ms silences every 4 s from 2 s on. No two
+    /// samples are equal, so a test can tell which samples a span holds.
+    fn monologue(at: u64) -> f32 {
+        let silent = at
+            .checked_sub(32_000)
+            .is_some_and(|since| since % 64_000 < 3_200 && since / 64_000 < 15);
+        if silent {
+            (at as f64 * 0.000_000_001) as f32
+        } else {
+            (0.5 + at as f64 * 0.000_000_5) as f32
+        }
+    }
+
+    fn monologue_spans() -> Vec<Span> {
+        let end = SpeechEvent::End {
+            at_sample: MONOLOGUE_SAMPLES,
+        };
+        Signal::new(monologue).until(MONOLOGUE_SAMPLES, Some(end))
+    }
+
+    #[test]
+    fn quiet_cut_loses_and_repeats_no_sample() {
+        let mut next = 0_u64;
+        for span in monologue_spans() {
+            let to = next + span.samples.len() as u64;
+            let clip: Vec<f32> = (next..to).map(monologue).collect();
+            assert!(span.samples == clip, "the span from sample {next} differs");
+            next = to;
+        }
+        assert_eq!(next, MONOLOGUE_SAMPLES);
+    }
+
+    #[test]
+    fn sixty_second_monologue_cut_counts() {
+        let spans = monologue_spans();
+        assert_eq!(
+            lengths(&spans),
+            [225_760, 240_000, 208_720, 240_000, 45_520]
+        );
+        assert_eq!(
+            spans.iter().map(|s| s.forced).collect::<Vec<_>>(),
+            [true, true, true, true, false]
+        );
+        let quiet = spans
+            .iter()
+            .filter(|s| s.forced && s.samples.len() < CUT_SPAN_SAMPLES)
+            .count();
+        let exact = spans
+            .iter()
+            .filter(|s| s.forced && s.samples.len() == CUT_SPAN_SAMPLES)
+            .count();
+        eprintln!("60 s monologue: {quiet} quiet cuts, {exact} exact cuts");
+        assert_eq!((quiet, exact), (2, 2));
     }
 }
