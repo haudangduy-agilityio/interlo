@@ -849,7 +849,9 @@ mod tests {
         gate.wait_until_entered();
         let args = crate::session::testing::start_args("speak", true);
         let began = std::time::Instant::now();
+        let page = meeting::StartPage::of_new_request(&handle.state::<crate::session::Session>());
         let started = tauri::async_runtime::block_on(meeting::start_meeting(
+            page,
             handle.clone(),
             args.mode,
             args.meeting_app_id,
